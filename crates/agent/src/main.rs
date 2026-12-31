@@ -61,6 +61,9 @@ enum Command {
         /// Restore only these paths
         #[arg(long)]
         only: Vec<String>,
+        /// Restore even if it cannot be proven which machine made the backup
+        #[arg(long)]
+        unverified: bool,
     },
 }
 
@@ -93,6 +96,8 @@ async fn run(args: Args) -> Result<ExitCode> {
         Command::Init { app } => backup::init(&config, &app).await,
         Command::Now { app, label } => backup::now(&config, &app, label.as_deref(), args.json).await,
         Command::List { app } => backup::list(&config, &app, args.json).await,
-        Command::Restore { app, backup, target, only } => backup::restore(&config, &app, backup, &target, &only).await,
+        Command::Restore { app, backup, target, only, unverified } => {
+            backup::restore(&config, &app, backup, &target, &only, unverified).await
+        }
     }
 }

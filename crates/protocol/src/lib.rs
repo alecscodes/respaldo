@@ -106,6 +106,23 @@ pub struct Backup {
     pub proof: Proof,
 }
 
+/// Where a machine sends a [`Finish`]. Part of what it signs.
+pub fn finish_path(app: &str) -> String {
+    format!("/{app}/run/finish")
+}
+
+impl Backup {
+    /// True when the owner of this key really made this backup, for this app and at this time. The
+    /// name of a snapshot is the hash of its content, so the signature covers every file in it.
+    pub fn is_signed_by(&self, public: &str, app: &str) -> bool {
+        let Proof { time_ms, nonce, signature, body } = &self.proof;
+        let (target, body_hash) = (&finish_path(app), &sha256_hex(body.as_bytes()));
+        let signed = Signed { method: "POST", target, machine: &self.machine, time_ms: *time_ms, nonce, body_hash };
+        // Otherwise a server could offer an old backup as the latest one.
+        self.time_ms.abs_diff(*time_ms) <= PROOF_WINDOW_MS && signed.verify(public, signature)
+    }
+}
+
 /// Like `println!`, which panics when the disk is full or the terminal is gone. A backup that is done must
 /// not be reported as failed because of that.
 pub fn say(text: impl Display) {
@@ -196,6 +213,24 @@ mod tests {
         for bad in ["", ".", "..", "a/b", "A", "-x", "a b", "ă", &"a".repeat(65)] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_backup_belongs_to_its_machine_app_and_time() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public = hex::encode(key.verifying_key().to_bytes());
+        let (body, nonce) = ("{}".to_string(), "n".to_string());
+        let body_hash = &sha256_hex(b"{}");
+        let signature = Signed { target: "/site/run/finish", body_hash, ..request() }.sign(&key);
+        let proof = Proof { time_ms: 1, nonce, signature, body };
+        let good = Backup { number: 1, time_ms: 600_001, machine: "m1".into(), proof };
+        assert!(good.is_signed_by(&public, "site"));
+        assert!(!good.is_signed_by(&public, "other"));
+        assert!(!good.is_signed_by(&hex::encode([8; 32]), "site"));
+        assert!(!Backup { time_ms: 600_002, ..good.clone() }.is_signed_by(&public, "site"));
+        assert!(!Backup { machine: "m2".into(), ..good.clone() }.is_signed_by(&public, "site"));
+        let proof = Proof { body: "{ }".into(), ..good.proof.clone() };
+        assert!(!Backup { proof, ..good }.is_signed_by(&public, "site"));
     }
 
     #[test]

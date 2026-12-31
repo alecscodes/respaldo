@@ -133,12 +133,29 @@ fn details(backup: &Backup) -> Result<Finish> {
         .with_context(|| format!("the server sent damaged details of backup {}", backup.number))
 }
 
+/// Nobody but the machine that made the backup could have written this list entry.
+fn verify(config: &Config, app: &str, backup: &Backup) -> Result<()> {
+    let (number, machine) = (backup.number, &backup.machine);
+    let keys = config.public(machine);
+    ensure!(
+        !keys.is_empty(),
+        "backup {number} is from {machine}, a machine without a key in the [trust] part of the configuration"
+    );
+    ensure!(
+        keys.iter().any(|key| backup.is_signed_by(key, app)),
+        "backup {number} does not have the signature of {machine}. If {machine} had another key then, add that public \
+         key to [trust]. If not, someone may have changed the backup on the server"
+    );
+    Ok(())
+}
+
 pub async fn list(config: &Config, name: &str, json: bool) -> Result<ExitCode> {
     config.app(name)?;
     let backups = Link::new(config)?.backups(name).await?;
     let mut rows = vec![];
     for backup in &backups {
         let Finish { label, warnings, .. } = details(backup)?;
+        let verified = verify(config, name, backup).is_ok();
         if json {
             rows.push(serde_json::json!({
                 "backup": backup.number,
@@ -146,11 +163,13 @@ pub async fn list(config: &Config, name: &str, json: bool) -> Result<ExitCode> {
                 "machine": backup.machine,
                 "label": label,
                 "warnings": warnings,
+                "verified": verified,
             }));
         } else {
             let warnings = if warnings { "  (some files could not be read)" } else { "" };
+            let verified = if verified { "" } else { "  (signature not verified)" };
             let (number, time) = (backup.number, local_time(backup.time_ms));
-            println!("{number:>5}  {time}  {}  {}{warnings}", backup.machine, label.unwrap_or_default());
+            println!("{number:>5}  {time}  {}  {}{warnings}{verified}", backup.machine, label.unwrap_or_default());
         }
     }
     if json {
@@ -167,6 +186,7 @@ pub async fn restore(
     number: Option<u64>,
     target: &Path,
     only: &[String],
+    unverified: bool,
 ) -> Result<ExitCode> {
     let app = config.app(name)?;
     let link = Link::new(config)?;
@@ -175,6 +195,9 @@ pub async fn restore(
         None => backups.last().with_context(|| format!("{name} has no backups yet"))?,
         Some(n) => backups.iter().find(|b| b.number == n).with_context(|| format!("{name} has no backup {n}"))?,
     };
+    if !unverified {
+        verify(config, name, backup).context("nothing was restored. To restore it anyway, add --unverified")?;
+    }
     let snapshot = details(backup)?.parts.remove("files").context("this backup has no files")?;
     let target = std::path::absolute(target)?;
     if target.exists() {

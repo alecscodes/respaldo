@@ -12,7 +12,8 @@ use axum::{
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
 use respaldo_protocol::{
-    Backup, Finish, H_BODY, H_MACHINE, H_NONCE, H_SIGNATURE, H_TIME, MAX_BODY, Signed, now_ms, sha256_hex, warn,
+    Backup, Finish, H_BODY, H_MACHINE, H_NONCE, H_SIGNATURE, H_TIME, MAX_BODY, Signed, finish_path, now_ms, sha256_hex,
+    warn,
 };
 use std::{
     path::{Path, PathBuf},
@@ -151,7 +152,7 @@ impl Link {
 
     /// Until the server has confirmed it, a backup does not count.
     pub async fn finish(&self, app: &str, finish: &Finish) -> Result<()> {
-        let target = format!("/{app}/run/finish");
+        let target = finish_path(app);
         self.ask(Method::POST, &target, serde_json::to_string(finish)?).await.map(drop)
     }
 
