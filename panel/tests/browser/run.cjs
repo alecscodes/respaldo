@@ -209,6 +209,13 @@ async function main() {
         fs.writeFileSync(other, 'x');
         page.on('dialog', (dialog) => dialog.accept()); // the page warns before it is closed
         await page.getByRole('link', { name: 'Archives' }).click();
+        await page.evaluate(() => {
+            const send = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.send = function (body) {
+                if (body instanceof ArrayBuffer) console.error('The page stops for as long as these bytes are copied');
+                send.call(this, body);
+            };
+        });
         proxy.lets = 2;
         await page.getByLabel('Files', { exact: true }).setInputFiles(large);
         await field('Name').fill('old disk');
@@ -297,10 +304,11 @@ async function main() {
 
 main()
     .catch(async (error) => {
+        process.exitCode = 1; // first, because what follows can fail too
         console.error(error);
-        await page?.screenshot({ path: 'storage/logs/browser.png', fullPage: true });
-        console.error('The page at that moment is in storage/logs/browser.png');
-        process.exitCode = 1;
+        console.error(`The page said:\n${await page?.locator('body').innerText()}`);
+        await page?.screenshot({ path: 'target/browser.png', fullPage: true });
+        console.error('A picture of it is in target/browser.png');
     })
     .finally(() => {
         stop();

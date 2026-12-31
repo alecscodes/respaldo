@@ -163,7 +163,7 @@ class Upload {
         await this.#withTicket(signal, (ticket) =>
             ask(`${ticket}/${number}`, {
                 method: 'put',
-                data,
+                data: new Blob([data]), // sending the bytes themselves stops the page until all are copied
                 headers,
                 signal,
                 onUploadProgress: ({ loaded }) => {
