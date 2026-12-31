@@ -3,8 +3,11 @@
 mod backup;
 mod config;
 mod database;
+mod doctor;
+mod ignore;
 mod link;
 mod restic;
+mod schedule;
 mod terms;
 
 use anyhow::Result;
@@ -49,6 +52,12 @@ enum Command {
         #[arg(long)]
         label: Option<String>,
     },
+    /// Show the last and the next backup of every app. Fails if one of them needs attention
+    Status,
+    /// Make the backups that are due. Cron runs this every 5 minutes
+    Tick,
+    /// Check everything that a backup needs, and say how to repair it
+    Doctor,
     /// Show the backups of an app
     List { app: String },
     /// Never delete this backup automatically. Only the owner of the server can undo it
@@ -108,6 +117,9 @@ async fn run(args: Args) -> Result<ExitCode> {
         Command::Terms { .. } | Command::Keygen | Command::DumpSqlite { .. } => unreachable!("handled above"),
         Command::Init { app } => backup::init(&config, &app).await,
         Command::Now { app, label } => backup::now(&config, &app, label.as_deref(), args.json).await,
+        Command::Status => backup::status(&config, args.json).await,
+        Command::Tick => schedule::tick(&config, &path).await,
+        Command::Doctor => doctor::run(&config, &path).await,
         Command::List { app } => backup::list(&config, &app, args.json).await,
         Command::Keep { app, backup } => backup::keep(&config, &app, backup).await,
         Command::Restore { app, backup, target, only, unverified } => {

@@ -1,6 +1,6 @@
 //! The configuration of a machine, and the files that hold its secrets.
 
-use crate::database::Database;
+use crate::{database::Database, ignore, schedule::Clock};
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
@@ -43,6 +43,9 @@ pub struct App {
     pub databases: BTreeMap<String, Database>,
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// When `respaldo tick` makes a backup by itself.
+    #[serde(default)]
+    pub at: Vec<Clock>,
     /// Encrypts the backups. Without it they cannot be read, so keep a copy somewhere else.
     pub password_file: PathBuf,
 }
@@ -53,16 +56,33 @@ pub struct Config {
     pub key: SigningKey,
     pub restic: PathBuf,
     pub state: PathBuf,
-    apps: BTreeMap<String, App>,
+    pub apps: BTreeMap<String, App>,
     trust: BTreeMap<String, Vec<String>>,
 }
 
+impl App {
+    /// Patterns for everything that is left out.
+    pub fn excludes(&self) -> Result<Vec<String>> {
+        let mut excludes = self.exclude.clone();
+        for path in &self.paths {
+            excludes.extend(ignore::patterns(path)?);
+        }
+        // Last, because the last pattern wins.
+        excludes.extend(self.databases.values().flat_map(Database::excludes));
+        Ok(excludes)
+    }
+}
+
 impl Config {
+    /// Also checks its secrets. Not earlier, so that a mistake in one app does not stop the others.
     pub fn app(&self, name: &str) -> Result<&App> {
-        self.apps.get(name).with_context(|| {
+        let app = self.apps.get(name).with_context(|| {
             let known: Vec<&str> = self.apps.keys().map(String::as_str).collect();
             format!("there is no app {name:?} in the configuration (known: {})", known.join(", "))
-        })
+        })?;
+        check_private(&app.password_file)?;
+        app.databases.values().filter_map(Database::secret).try_for_each(|file| check_private(file))?;
+        Ok(app)
     }
 
     /// The public keys of a machine, now and earlier. They come from here and never from the server, which
@@ -150,16 +170,14 @@ pub fn load(path: &Path) -> Result<Config> {
         for (database, settings) in &mut app.databases {
             let free = database != FILES && valid_name(database);
             ensure!(free, "{name}: {database:?} is not a valid name for a database: use a-z, 0-9 and dashes");
-            if let Some(file) = settings.secret() {
+            if let Some(file) = settings.secret_mut() {
                 *file = folder.join(&*file);
-                check_private(file)?;
             }
             if let Database::Sqlite { path } = settings {
                 ensure!(path.is_absolute(), "{name}: {} has to be a full path", path.display());
             }
         }
         app.password_file = folder.join(&app.password_file);
-        check_private(&app.password_file)?;
     }
     let key = key_path(path);
     check_private(&key)?;

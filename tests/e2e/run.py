@@ -799,6 +799,82 @@ path = "{live}"
     b.check(os.listdir(b.home + '/back2') == ['respaldo-databases'], 'an app can also be only databases')
 
 
+def schedule(b):
+    """What the program does by itself: ignore files, backups from cron, and checks."""
+    data, config, state = b.home + '/data', b.home + '/m1/config.toml', b.home + '/m1/state/site.schedule'
+    kept = ['.env', '.git/config', '.gitignore', '.respaldoignore', 'app/[1]/5', 'app/cache/2', 'app/keep.log', 'app/storage/logs/3']
+    for path in kept + ['cache/1', 'app/x.log', 'storage/logs/4']:
+        os.makedirs(os.path.dirname(f'{data}/{path}'), exist_ok=True), write(f'{data}/{path}', 'x')
+    write(data + '/.respaldoignore', '# comment\n/cache/\n*.log\n!keep.log\nstorage/logs\n'), write(data + '/.gitignore', '.env\n')
+    b.setup()
+    in_12_hours = time.strftime('%H:%M', time.localtime(time.time() + 12 * 3600))  # so that nothing gets due during the test
+    text = open(config).read().replace('[apps.site]', f'[apps.site]\nat = ["{in_12_hours}"]')
+    write(config, text)
+
+    r = b.run('doctor', code=1)
+    b.check(r.out.count('FAIL') == 1 and 'FAIL  cron' in r.out, 'doctor finds that only cron is missing')
+    line = r.out.splitlines()[-1]
+    b.check(line.startswith('*/5 * * * * '), 'and gives the line for it')
+
+    def cron():
+        """What cron does with the line."""
+        p = b.spawn(['sh', '-c', line.split(' ', 5)[5].replace('\\%', '%')])
+        return p.wait(60)
+
+    def since(**changes):
+        """As if some time had passed."""
+        write(state, json.dumps({'done': 0, 'tried': 0, 'failures': 0, 'running': False, **changes}))
+
+    b.check('no backups yet' in b.run('status', code=1).out, 'status says that there is no backup')
+    b.check(cron() == 0 and len(b.backups()) == 1, 'cron makes the first one')
+    b.check(cron() == 0 and len(b.backups()) == 1, 'and no other one before its time')
+    b.check(b.run('doctor').out.count('FAIL') == 0 and open(b.home + '/m1/state/cron.log').read() == '', 'now doctor finds nothing')
+    status = json.loads(b.run('status', '--json').out)[0]
+    in_time = 11 * 3600 < status['next'] - time.time() < 12.5 * 3600
+    b.check(status['backup'] == 1 and in_time and not status['late'], 'status knows the last and the next backup')
+    b.run('restore', 'site', '--target', b.home + '/back')
+    root = b.home + '/back' + data
+    files = sorted(os.path.relpath(os.path.join(d, f), root) for d, _, names in os.walk(root) for f in names)
+    b.check(files == kept, f'.respaldoignore is respected and .gitignore is not: {files if files != kept else ""}')
+
+    now = int(time.time())
+    since(done=now - 2 * 86400)
+    b.check('(late)' in b.run('status', code=1).out, 'after two days without the machine, status says that a backup is late')
+    with open(b.home + '/m1/state/respaldo.tick') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        b.check(cron() == 0 and len(b.backups()) == 1, 'cron does not start a second one while one is running')
+        since(done=now - 2 * 86400, tried=now, failures=1, running=True)
+        b.check('are being made now' in b.run('status').out, 'and status does not call that late')
+        since(done=now - 2 * 86400, tried=now - 86401, failures=1, running=True)
+        b.check('(late)' in b.run('status', code=1).out, 'unless it hangs since yesterday')
+    b.check(cron() == 0 and len(b.backups()) == 2, 'cron makes up for it')
+
+    write(config, text + '[apps.site.databases.gone]\ntype = "sqlite"\npath = "/gone.sqlite"\n')
+    since(done=now - 2 * 86400)
+    b.check(cron() == 1 and cron() == 0 and 'failed 1 times' in b.run('status', code=1).out, 'one that fails is not tried again at once')
+    b.check('cannot open /gone.sqlite' in open(b.home + '/m1/state/respaldo.log').read(), 'the log says why')
+    since(done=now - 2 * 86400, tried=now - 15 * 60, failures=1)
+    b.check(cron() == 1 and json.load(open(state))['failures'] == 2, 'but after 15 minutes')
+    b.check('cannot open /gone.sqlite' in b.run('doctor', code=1).out, 'doctor finds it too')
+    write(config, text), b.run('now', 'site')
+    b.check(cron() == 0 and len(b.backups()) == 3 and 'failed' not in b.run('status').out, 'a good backup by hand counts too')
+
+    write(data + '/closed', ''), os.chmod(data + '/closed', 0), b.run('now', 'site', code=3)
+    b.check('some files could not be read' in b.run('status', code=1).out, 'status tells about files that could not be read')
+    os.remove(data + '/closed'), os.chmod(b.home + '/m1/password', 0o644), since(done=now - 2 * 86400)
+    b.check(cron() == 1 and 'chmod 600' in open(b.home + '/m1/state/respaldo.log').read(), 'a password that others can read stops only its own app')
+    os.chmod(b.home + '/m1/password', 0o600), write(config, 'x')
+    b.check(cron() == 1 and 'cannot parse' in open(b.home + '/m1/state/cron.log').read(), 'and a configuration with a mistake leaves its reason in cron.log')
+    write(config, text), b.run('now', 'site')
+
+    os.chmod(b.bin + '/restic', 0o644)
+    b.check('FAIL  restic' in b.run('doctor', code=1).out, 'doctor finds a folder where no program may run')
+    os.chmod(b.bin + '/restic', 0o755), b.kill_vault()
+    t = time.time()
+    b.check('does not answer' in b.run('doctor', code=1).out and time.time() - t < 30, 'and a server that is down')
+    b.start_vault()
+
+
 def full_disk(b):
     """Almost no free space, 1 GB of memory, no root."""
     data = 1500
@@ -939,7 +1015,7 @@ def rules(b):
     b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, copied_key, retention, space, databases, full_disk, full_server, slow_connection, restore, rules)}
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, copied_key, retention, space, databases, schedule, full_disk, full_server, slow_connection, restore, rules)}
 
 
 def main():

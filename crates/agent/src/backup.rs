@@ -2,9 +2,9 @@
 
 use crate::{
     config::{Config, FILES, private_dir},
-    database::Database,
     link::{Confirmed, Link, Socket},
     restic::{Space, Stop, command, space, spawn, wait},
+    schedule,
 };
 use anyhow::{Context, Result, bail, ensure};
 use respaldo_protocol::{Backup, Finish, say, size, valid_label, valid_name, warn};
@@ -12,7 +12,6 @@ use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     fs::{File, TryLockError},
-    io::Write,
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
 };
@@ -110,7 +109,7 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
     for (part, database) in &app.databases {
         let mut command = start()?;
         command.args(["--stdin-filename", &database.file_name(part), "--stdin-from-command", "--"]);
-        database.dump(&mut command)?;
+        database.dump(&mut command, false)?;
         let (code, summary) = run(&mut command, &mut stop).await?;
         ensure!(code == Some(0), "the backup of the database {part} failed");
         parts.insert(part.clone(), total.add(summary)?);
@@ -120,8 +119,7 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
         if space == Space::Tight {
             command.args(["--read-concurrency", "1"]);
         }
-        let excludes = app.exclude.iter().cloned().chain(app.databases.values().flat_map(Database::excludes));
-        command.args(excludes.map(|e| format!("--exclude={e}"))).arg("--").args(&app.paths);
+        command.args(app.excludes()?.iter().map(|e| format!("--exclude={e}"))).arg("--").args(&app.paths);
         let (code, summary) = run(&mut command, &mut stop).await?;
         warnings = code == Some(INCOMPLETE);
         ensure!(code == Some(0) || warnings, "the backup of the files of {name} failed");
@@ -135,6 +133,7 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
         () = stop.requested() => bail!("stopped before the server confirmed the backup"),
     };
     last.save(vec![number]);
+    schedule::State::done(config, name);
     if json {
         let result = serde_json::json!({
             "app": name,
@@ -175,22 +174,13 @@ impl Last {
     /// Empty when it is missing or damaged. That gives a false alarm, but never stops a backup.
     fn load(config: &Config, name: &str) -> Self {
         let path = config.state.join(format!("{name}.last"));
-        let numbers = std::fs::read(&path).ok().and_then(|text| serde_json::from_slice(&text).ok());
-        Self { path, numbers: numbers.unwrap_or_default() }
+        let numbers = schedule::read(&path).unwrap_or_default();
+        Self { path, numbers }
     }
 
     fn save(&self, mut numbers: Vec<u64>) {
         numbers.dedup();
-        let temporary = self.path.with_added_extension("new");
-        let text = serde_json::to_vec(&numbers).expect("plain data");
-        let written = File::create(&temporary).and_then(|mut file| {
-            file.write_all(&text)?;
-            file.sync_all()?; // after a power cut an old number would look like a copied key
-            std::fs::rename(&temporary, &self.path)
-        });
-        if let Err(e) = written {
-            warn(format!("respaldo: cannot write {}: {e}", self.path.display()));
-        }
+        schedule::write(&self.path, &numbers);
     }
 }
 
@@ -257,6 +247,54 @@ pub async fn list(config: &Config, name: &str, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// For people, and with its exit code for scripts: 1 when an app needs attention.
+pub async fn status(config: &Config, json: bool) -> Result<ExitCode> {
+    let (link, mut rows, mut healthy) = (Link::new(config)?, vec![], true);
+    let running = schedule::is_running(config);
+    for (name, app) in &config.apps {
+        let backups = link.backups_soon(name).await;
+        let last = backups.as_ref().ok().and_then(|backups| backups.iter().rfind(|b| b.trashed.is_none()));
+        let (next, late) = (schedule::next(config, name, app), schedule::is_late(config, name, app));
+        let failures = schedule::State::load(config, name).failures(running);
+        let warnings = last.is_some_and(|b| details(b).is_ok_and(|finish| finish.warnings));
+        healthy &= last.is_some() && !late && failures == 0 && !warnings;
+        if json {
+            rows.push(serde_json::json!({
+                "app": name,
+                "error": backups.as_ref().err().map(|e| format!("{e:#}")),
+                "backup": last.map(|b| b.number),
+                "time": last.map(|b| b.time_ms / 1000),
+                "next": next,
+                "late": late,
+                "running": running,
+                "warnings": warnings,
+                "failures": failures,
+            }));
+            continue;
+        }
+        let last = match (&backups, last) {
+            (Err(e), _) => format!("{e:#}"),
+            (_, None) => "no backups yet".into(),
+            (_, Some(b)) => format!("backup {} of {}", b.number, local_time(b.time_ms)),
+        };
+        let next = next.map_or("no schedule".into(), |next| format!("next {}", local_time(next * 1000)));
+        let late = if late { "  (late)" } else { "" };
+        let warnings = if warnings { "  (some files could not be read)" } else { "" };
+        let log = schedule::log_path(config);
+        let failures = match failures {
+            0 => String::new(),
+            n => format!("  (failed {n} times, see {})", log.display()),
+        };
+        println!("{name}: {last}{warnings}, {next}{late}{failures}");
+    }
+    if json {
+        println!("{}", serde_json::Value::Array(rows));
+    } else if running {
+        println!("Backups are being made now");
+    }
+    Ok(if healthy { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
 pub async fn keep(config: &Config, name: &str, number: u64) -> Result<ExitCode> {
     config.app(name)?;
     Link::new(config)?.keep(name, number).await?;
@@ -308,7 +346,7 @@ pub async fn restore(
 }
 
 /// In the time zone of this machine.
-fn local_time(time_ms: u64) -> String {
+pub fn local_time(time_ms: u64) -> String {
     let seconds = (time_ms / 1000) as _;
     // SAFETY: `tm` is plain numbers, and both pointers are valid for the whole call.
     let time = unsafe {

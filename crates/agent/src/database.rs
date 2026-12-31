@@ -1,6 +1,7 @@
 //! Databases go straight from their own dump program into restic: no temporary file, and no password
 //! on a command line, which other users of the machine can see.
 
+use crate::ignore::exactly;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
@@ -8,6 +9,7 @@ use std::{
     ffi::OsString,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
+    process::Stdio,
     time::Duration,
 };
 use tokio::process::Command;
@@ -38,7 +40,15 @@ pub enum Database {
 }
 
 impl Database {
-    pub fn secret(&mut self) -> Option<&mut PathBuf> {
+    pub fn secret(&self) -> Option<&PathBuf> {
+        match self {
+            Self::Mysql { options_file, .. } => options_file.as_ref(),
+            Self::Postgres { password_file, .. } => password_file.as_ref(),
+            Self::Sqlite { .. } => None,
+        }
+    }
+
+    pub fn secret_mut(&mut self) -> Option<&mut PathBuf> {
         match self {
             Self::Mysql { options_file, .. } => options_file.as_mut(),
             Self::Postgres { password_file, .. } => password_file.as_mut(),
@@ -51,8 +61,22 @@ impl Database {
         format!("{name}.{}", if matches!(self, Self::Sqlite { .. }) { "sqlite" } else { "sql" })
     }
 
+    /// Reads everything but the data, to see that a dump would work.
+    pub async fn check(&self) -> Result<()> {
+        if let Self::Sqlite { path } = self {
+            let count = |row: &rusqlite::Row| row.get::<_, i64>(0);
+            open_sqlite(path)?.query_row("SELECT count(*) FROM sqlite_schema", [], count)?;
+            return Ok(());
+        }
+        let mut dump = Command::new("env"); // runs the program that `dump` adds
+        self.dump(&mut dump, true)?;
+        let output = dump.stdin(Stdio::null()).output().await?;
+        ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr).trim());
+        Ok(())
+    }
+
     /// Adds the program that restic runs. If it fails, restic makes no snapshot.
-    pub fn dump(&self, command: &mut Command) -> Result<()> {
+    pub fn dump(&self, command: &mut Command, only_schema: bool) -> Result<()> {
         match self {
             Self::Mysql { database, options_file } => {
                 command.arg(find("mysqldump").or_else(|_| find("mariadb-dump"))?);
@@ -64,6 +88,7 @@ impl Database {
                 command
                     .args(["--single-transaction", "--quick", "--no-tablespaces", "--hex-blob"])
                     .args(["--default-character-set=utf8mb4", "--routines", "--events", "--triggers"])
+                    .args(only_schema.then_some("--no-data"))
                     .args(["--", database]);
             }
             Self::Postgres { database, host, port, user, password_file } => {
@@ -71,6 +96,7 @@ impl Database {
                 command.args(host.iter().map(|host| option("--host", host)));
                 command.args(port.iter().map(|port| option("--port", port.to_string())));
                 command.args(user.iter().map(|user| option("--username", user)));
+                command.args(only_schema.then_some("--schema-only"));
                 if let Some(file) = password_file {
                     command.env("PGPASSFILE", file);
                 }
@@ -85,8 +111,7 @@ impl Database {
     /// Patterns for the files of this database, because a copy made while the site writes can be damaged.
     pub fn excludes(&self) -> Vec<String> {
         let Self::Sqlite { path } = self else { return vec![] };
-        let path = path.to_string_lossy().replace('\\', "\\\\");
-        let path = ['*', '?', '['].iter().fold(path, |path, special| path.replace(*special, &format!("\\{special}")));
+        let path = exactly(path);
         ["", "-wal", "-shm", "-journal"].iter().map(|end| format!("{path}{end}")).collect()
     }
 }
@@ -106,11 +131,16 @@ fn find(program: &str) -> Result<PathBuf> {
         .with_context(|| format!("{program} is not installed, or not in PATH"))
 }
 
-/// Writes a database page by page, as it was at one moment, while other programs go on using it.
-pub fn dump_sqlite(path: &Path, output: impl Write) -> Result<()> {
+fn open_sqlite(path: &Path) -> Result<Connection> {
     let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("cannot open {}", path.display()))?;
     database.busy_timeout(Duration::from_secs(60))?;
+    Ok(database)
+}
+
+/// Writes a database page by page, as it was at one moment, while other programs go on using it.
+pub fn dump_sqlite(path: &Path, output: impl Write) -> Result<()> {
+    let database = open_sqlite(path)?;
     let mut output = BufWriter::new(output);
     // One statement is one read transaction, so all pages are of the same moment.
     let mut pages = database.prepare("SELECT data FROM sqlite_dbpage ORDER BY pgno")?;
@@ -121,16 +151,4 @@ pub fn dump_sqlite(path: &Path, output: impl Write) -> Result<()> {
     }
     ensure!(count > 0, "{} is empty", path.display());
     Ok(output.flush()?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn restic_patterns_match_only_the_files_of_the_database() {
-        let database = Database::Sqlite { path: "/a/b[1]*?\\.db".into() };
-        assert_eq!(database.excludes()[0], r"/a/b\[1]\*\?\\.db");
-        assert_eq!(database.excludes()[1], r"/a/b\[1]\*\?\\.db-wal");
-    }
 }
