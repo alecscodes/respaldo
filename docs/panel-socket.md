@@ -22,6 +22,16 @@ A good answer is `200`. Any other one has a sentence in English as its body, whi
 | `POST /alex.site/12/keep` | | Also `unkeep`, `trash` and `untrash` |
 | `POST /alex.site/trust/alex.web-1` | | The owner has looked at the alarm about a copied key |
 
+Files of the backups. The vault keeps a list of them, which is ready a few minutes after a backup. Lists come in pages of 1000, and `skip` asks for the next one. `part` is `files` or the name of a database. Without it, a request is about all parts. Until the first list is ready the answer is `404`.
+
+| Request | Body | What it does |
+|---|---|---|
+| `GET /alex.site/12/files?path=/home/alex` | | What is in a folder: `part`, `folder`, `name`, `kind` (`dir`, `file`, `symlink`...), `size`, `mode`, `time_ms`, and the `first` and `last` backup that has the same version. The top folder is `/` |
+| `GET /alex.site/find?text=invoice` | | Searches the names in all backups, or whole paths if there is a slash in the text. Adds the `machine` and the number of `versions`, and shows the newest |
+| `GET /alex.site/versions?machine=alex.web-1&path=/a.txt` | | Every version of one file, oldest first |
+| `GET /alex.site/12/compare/14` | | What is different between two backups of one machine: `change` is `added`, `removed` or `changed`, with the size `before` and `after` |
+| `POST /alex.site/12/ticket` | `{"format": "zip", "places": [{"part": "files", "path": "/home/alex/www"}]}` | Answers with a `ticket`. The browser downloads from `/-/files/<ticket>/<any name>` on the public address of the vault, until a day after its last request. An account can have 4 downloads at the same time and the server 8, more get `503`. The format is `zip`, `tar`, `file` for one file, or `view` to show one of at most 10 MB. A view is never run as a program: only common pictures are pictures, everything else is text. A name that is no text can only be downloaded with the folder that has it. In a ZIP its bytes are written like `%E9`, and `\` is `%5C` |
+
 The answer of `GET /overview`, with times in milliseconds since 1970 and sizes in bytes:
 
 - `version`, `server` (its public key), `started_ms`, `disk` with `free`, `total` and `reserve`, the `retention` of the server and the limits of the `accounts` in MB

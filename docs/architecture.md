@@ -90,6 +90,10 @@ curl -X POST --unix-socket <data>/admin/socket http://vault/alex.site/trust/alex
 
 **A tight mode for full disks.** With its defaults restic needed 121 MB of temporary space. With one connection and one file at a time it needed 52 MB. The agent chooses by free space: normal from 512 MB, tight from 70 MB, and below that it refuses.
 
+**The vault keeps a list of the files.** Asking restic for every folder that somebody opens would take seconds each time, and searching through all backups would take minutes. After each backup the vault reads the names, sizes and times once and keeps them in one SQLite file per app, in the `catalogue` folder beside the passwords, because names of files can be private too. A version of a file that is in 100 backups is one line in it. The list can always be made again from the backups, so a damaged one is thrown away.
+
+**Downloads do not go through the panel.** The panel reads whole answers into memory and gives up after 30 seconds, which is not enough for a large file. It gets a ticket from the vault instead, and the browser fetches the files from the vault with it. The vault makes the archive while it sends it, so nothing is written to the disk. Nothing is deleted from an app while somebody downloads from it, so a browser that takes almost nothing is cut off. A download that fails breaks off, so that it never looks complete. What is shown in the browser runs in a sandbox without scripts, and pages and drawings are shown as text.
+
 **One repository per app.** Isolation, clear limits and clean deletion. The price: identical files in two apps are stored twice.
 
 **The panel is separate from the vault.** The panel will use [Laravel for Rust](https://laravel.com/rust), which brings accounts, two-factor sign-in, queues and schedules, but is still in beta. The vault is plain axum. A problem in the panel cannot touch the backups, and the vault enforces the trash even if the panel is broken into.

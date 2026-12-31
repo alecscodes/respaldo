@@ -135,7 +135,7 @@ pub async fn gains(vault: &Vault, app: &str) -> anyhow::Result<Vec<Gain>> {
         let ids: Vec<&str> = backups
             .iter()
             .filter(|b| Some(b.number) != without)
-            .flat_map(|b| &b.snapshots)
+            .flat_map(|b| b.parts.values())
             .map(String::as_str)
             .collect();
         if ids.is_empty() {

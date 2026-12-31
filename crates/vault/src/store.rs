@@ -149,7 +149,7 @@ pub async fn read(path: &Path, range: Option<&str>) -> Res<Response> {
 }
 
 /// `bytes=a-b` or `bytes=a-`, as a start and an exclusive end.
-fn parse_range(range: &str, len: u64) -> Option<(u64, u64)> {
+pub fn parse_range(range: &str, len: u64) -> Option<(u64, u64)> {
     let (start, end) = range.strip_prefix("bytes=")?.split_once('-')?;
     let start = start.parse().ok()?;
     let end = if end.is_empty() { len } else { end.parse::<u64>().ok()?.saturating_add(1).min(len) };

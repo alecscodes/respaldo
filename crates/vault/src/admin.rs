@@ -2,7 +2,10 @@
 //! once: `curl --unix-socket <data>/admin/socket http://vault/site/space`
 
 use crate::{
-    Fail, Res, Vault, io,
+    Fail, Res, Vault,
+    catalogue::{self, Change, Entry, Found},
+    download::{self, Order},
+    io,
     link::{self, Welcome},
     maintenance,
     registry::{Book, Choice, sure},
@@ -53,6 +56,11 @@ fn router() -> Router<Arc<Vault>> {
         .route("/{app}/back", post(bring_back))
         .route("/{app}/now", post(back_up_now))
         .route("/{app}/space", get(show_space))
+        .route("/{app}/find", get(find))
+        .route("/{app}/versions", get(versions))
+        .route("/{app}/{number}/files", get(folder))
+        .route("/{app}/{number}/compare/{other}", get(compare))
+        .route("/{app}/{number}/ticket", post(order))
         .route("/{app}/{number}/{action}", post(act))
         .route("/{app}/trust/{machine}", post(trust))
 }
@@ -205,6 +213,59 @@ async fn show_space(State(vault): Shared, Path(app): Path<String>) -> Res<Json<V
         (StatusCode::INTERNAL_SERVER_ERROR, "restic could not measure the backups")
     })?;
     Ok(Json(json!({ "space": space, "notice": space.notice(), "backups": gains })))
+}
+
+#[derive(Deserialize)]
+struct Look {
+    /// Without it, all parts of the backup.
+    part: Option<String>,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    machine: String,
+    #[serde(default)]
+    text: String,
+    /// How many rows the panel already has.
+    #[serde(default)]
+    skip: usize,
+}
+
+async fn folder(
+    State(vault): Shared,
+    Path((app, number)): Path<(String, u64)>,
+    Query(look): Query<Look>,
+) -> Res<Json<Vec<Entry>>> {
+    catalogue::ask(&vault, &app, move |db| catalogue::folder(db, number, look.part.as_deref(), &look.path, look.skip))
+        .await
+        .map(Json)
+}
+
+async fn find(State(vault): Shared, Path(app): Path<String>, Query(look): Query<Look>) -> Res<Json<Vec<Found>>> {
+    catalogue::ask(&vault, &app, move |db| catalogue::find(db, &look.text, look.skip)).await.map(Json)
+}
+
+async fn versions(State(vault): Shared, Path(app): Path<String>, Query(look): Query<Look>) -> Res<Json<Vec<Entry>>> {
+    catalogue::ask(&vault, &app, move |db| catalogue::versions(db, &look.machine, look.part.as_deref(), &look.path))
+        .await
+        .map(Json)
+}
+
+async fn compare(
+    State(vault): Shared,
+    Path((app, number, other)): Path<(String, u64, u64)>,
+    Query(look): Query<Look>,
+) -> Res<Json<Vec<Change>>> {
+    catalogue::ask(&vault, &app, move |db| catalogue::compare(db, number, other, look.skip)).await.map(Json)
+}
+
+/// The browser gets the files at `/-/files/<ticket>/<any name>`.
+async fn order(
+    State(vault): Shared,
+    Path((app, number)): Path<(String, u64)>,
+    Json(order): Json<Order>,
+) -> Res<Json<Value>> {
+    let ticket = download::order(&vault, &app, number, order).await?;
+    Ok(Json(json!({ "ticket": ticket })))
 }
 
 async fn act(State(vault): Shared, Path((app, number, action)): Path<(String, u64, String)>) -> Res<StatusCode> {

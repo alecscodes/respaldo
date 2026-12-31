@@ -189,13 +189,13 @@ impl Book {
             }
         }
         for backup in self.backups.extract_if(.., |b| gone.contains(&b.number)) {
-            self.loose.extend(snapshots_of(&backup).map(|id| (id, TRASH_MS)));
+            self.loose.extend(parts_of(&backup).into_values().map(|id| (id, TRASH_MS)));
         }
         self.loose.values_mut().for_each(|age| *age = age.saturating_add(passed));
         for id in snapshots {
             self.loose.entry(id).or_insert(0);
         }
-        let used: HashSet<String> = self.backups.iter().flat_map(snapshots_of).collect();
+        let used: HashSet<String> = self.backups.iter().flat_map(|backup| parts_of(backup).into_values()).collect();
         self.loose.retain(|id, _| !used.contains(id));
         (added, gone)
     }
@@ -237,15 +237,17 @@ impl Book {
     }
 }
 
-fn snapshots_of(backup: &Backup) -> impl Iterator<Item = String> + use<> {
-    Finish::parse(&backup.proof.body).expect("checked when it was confirmed").parts.into_values()
+fn parts_of(backup: &Backup) -> BTreeMap<String, String> {
+    Finish::parse(&backup.proof.body).expect("checked when it was confirmed").parts
 }
 
 pub struct Held {
     pub number: u64,
     pub keep: bool,
     pub trashed: bool,
-    pub snapshots: Vec<String>,
+    pub machine: String,
+    /// The snapshot of each part.
+    pub parts: BTreeMap<String, String>,
 }
 
 /// For [`Registry::change`], when nothing can go wrong.
@@ -295,7 +297,8 @@ impl Registry {
             number: b.number,
             keep: b.keep,
             trashed: b.trashed.is_some(),
-            snapshots: snapshots_of(b).collect(),
+            machine: b.machine.clone(),
+            parts: parts_of(b),
         };
         self.read(app, |book| book.backups.iter().map(held).collect()).await
     }
