@@ -25,6 +25,18 @@
 
 **A restore does not trust the server.** Each backup carries the request that completed it, signed by its machine. `restore` checks that signature before it writes anything. The name of a restic snapshot is the hash of its content, and it names the hashes of everything below it, which restic checks while it reads. So the signature covers every file, and nobody can change a backup, move it to another app or offer an old one as new. The number of the backup is signed too, because the vault gives it at the beginning. The public key comes from the configuration of the machine and never from the server. The server can still hide backups: `list` then shows fewer of them.
 
+**Old backups are thinned out by the vault alone.** By default the last backup of each of the last 7 days, 4 weeks and 6 months that have one stays (`retention` in the configuration, for all apps or for one). Days, weeks and months are in UTC. The last 3 backups without warnings, the newest one and those marked Keep always stay. Each machine that uses an app has its own history. The rule compares backups with each other and never with the current time, so a wrong clock or a machine that was off for a year cannot make good backups look old.
+
+**Nothing is deleted at once.** A backup that is no longer needed goes to the trash and can still be restored for 7 days. The days are counted while the vault runs, not by the date. If the policy changes, or the owner deletes others, what is needed again comes out of the trash. Then the vault forgets its snapshots and removes the data that no other backup needs. A snapshot that belongs to no backup waits the same 7 days, because the next backup can use its data. Deleting waits until no machine has an open run or has read anything for 15 minutes, and machines wait while it goes on. It is written down first, so after a sudden stop it starts again.
+
+**Machines may protect, only the owner may delete.** A machine can mark a backup Keep. Removing Keep and using the trash is for the owner of the server, through a private socket until there is a panel:
+
+```bash
+curl -X POST --unix-socket <data>/admin/socket http://vault/site/12/trash
+```
+
+The actions are `keep`, `unkeep`, `trash` and `untrash`. What comes back from the trash is marked Keep, because the policy would move it there again.
+
 **A damaged or missing registry stops the vault.** Starting with an empty one would look as if there were no backups. The same goes for an app whose folder is not there. If the whole disk is not mounted, the vault starts, and answers that the app is not set up, never that there are no backups. When the disk is mounted later, the vault notices and stops, so that its supervisor starts it again with the right data.
 
 **The vault repairs the index after an interruption.** Restic saves its index every few minutes. When it is killed, the data of the last minutes is on the server, but restic does not know. In our measurements a backup killed at 10, 50 and 90% sent 2.9 GB for 1.5 GB of data. With the repair it sent 1.5 GB.

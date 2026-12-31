@@ -24,6 +24,10 @@ use tokio::{fs, process::Command, time::Instant};
 /// How long a silent machine keeps other machines out. Restic renews its lock every 5 minutes, so
 /// a machine that is only reading files is not silent.
 const LEASE: Duration = Duration::from_secs(15 * 60);
+/// How long the vault leaves alone what a machine that never came back has sent, because the next backup can use it.
+const ABANDONED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// A restore that was going on when the vault stopped tries again at least every 15 seconds.
+pub const AFTER_START: Duration = Duration::from_secs(20);
 const BUSY: Fail = (StatusCode::CONFLICT, "another machine is using this app");
 
 #[derive(Clone, PartialEq)]
@@ -33,6 +37,8 @@ enum Phase {
     /// Clean. Waiting for the machine to ask again.
     Ready,
     Open,
+    /// The vault is deleting data. Nobody may add or read.
+    Closed,
 }
 
 #[derive(Clone)]
@@ -47,7 +53,7 @@ impl Run {
     fn keeps_out(&self, other: &str) -> bool {
         self.machine != other
             && match self.phase {
-                Phase::Preparing => true,
+                Phase::Preparing | Phase::Closed => true,
                 Phase::Ready | Phase::Open => self.last_seen.elapsed() < LEASE,
             }
     }
@@ -72,6 +78,8 @@ pub struct Runs {
     open: Mutex<HashMap<String, Run>>,
     /// When each machine signed its newest request to begin or create an app.
     newest: Mutex<HashMap<(String, String), u64>>,
+    /// Until when somebody may be reading. Deleting data would break a restore.
+    read_until: Mutex<HashMap<String, Instant>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,11 +107,18 @@ async fn write_marker(vault: &Vault, app: &str, machine: &str) -> Res<()> {
     store::replace(&marker_path(&vault.data, app), &text).await.map_err(io)
 }
 
+/// Ends a run for good before its data is deleted. With the marker, its machine could go on after a restart
+/// of the vault and confirm a backup without that data.
+pub async fn forget(vault: &Vault, app: &str) -> std::io::Result<()> {
+    store::remove(&marker_path(&vault.data, app)).await
+}
+
 impl Runs {
     /// The runs that were open when the vault stopped. Their machines may continue.
     pub fn load<'a>(data: &Path, apps: impl Iterator<Item = &'a String>) -> anyhow::Result<Self> {
         let runs = Self::default();
         for app in apps {
+            runs.read_until.lock().expect("reads").insert(app.clone(), Instant::now() + AFTER_START);
             let marker = read_marker(data, app);
             if let Some(Marker { machine, .. }) =
                 marker.with_context(|| format!("cannot read {}", marker_path(data, app).display()))?
@@ -166,9 +181,10 @@ impl Runs {
         let mut runs = self.open.lock().expect("runs");
         let before = runs.get(app).cloned();
         let next = match &before {
+            Some(run) if run.phase == Phase::Closed => return Ok((Next::Wait, before)),
             Some(run) if run.keeps_out(machine) => return Err(BUSY),
             Some(run) => match run.phase {
-                Phase::Preparing => return Ok((Next::Wait, before)),
+                Phase::Preparing | Phase::Closed => return Ok((Next::Wait, before)),
                 Phase::Ready if run.machine == machine => Next::Continue,
                 Phase::Ready | Phase::Open => Next::Tidy,
             },
@@ -177,6 +193,36 @@ impl Runs {
         let phase = if next == Next::Continue { Phase::Open } else { Phase::Preparing };
         runs.insert(app.into(), Run { machine: machine.into(), last_seen: Instant::now(), phase });
         Ok((next, before))
+    }
+
+    /// Before every read of repository files.
+    pub fn reading(&self, app: &str, machine: &str) -> Res<()> {
+        let open = self.open.lock().expect("runs");
+        match open.get(app) {
+            Some(run) if run.phase == Phase::Closed => {
+                return Err((StatusCode::SERVICE_UNAVAILABLE, "the server is deleting old backups of this app"));
+            }
+            // It reads for its backup, and the open run is enough to keep the data. Otherwise an app with
+            // a backup every 10 minutes would never be cleaned.
+            Some(run) if run.machine == machine && run.last_seen.elapsed() < LEASE => return Ok(()),
+            _ => {}
+        }
+        self.read_until.lock().expect("reads").insert(app.into(), Instant::now() + LEASE);
+        Ok(())
+    }
+
+    /// Closes an app to all machines, if none of them is using it. [`Self::clear`] opens it again.
+    pub fn close(&self, app: &str) -> bool {
+        let mut open = self.open.lock().expect("runs");
+        let used = open.get(app).is_some_and(|run| match run.phase {
+            Phase::Preparing | Phase::Closed => true,
+            Phase::Ready | Phase::Open => run.last_seen.elapsed() < ABANDONED,
+        });
+        if used || self.read_until.lock().expect("reads").get(app).is_some_and(|until| *until > Instant::now()) {
+            return false;
+        }
+        open.insert(app.into(), Run { machine: String::new(), last_seen: Instant::now(), phase: Phase::Closed });
+        true
     }
 
     fn undo(&self, app: &str, before: Option<Run>) {
@@ -238,7 +284,7 @@ async fn tidy(vault: &Vault, app: &str) -> anyhow::Result<()> {
     restic(vault, app, &["repair", "index"]).await
 }
 
-async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<()> {
+pub async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<()> {
     let output = Command::new(&vault.restic)
         .arg("--repo")
         .arg(vault.repo(app))
@@ -287,13 +333,13 @@ pub async fn finish(vault: &Vault, app: &str, caller: Caller, body: Body) -> Res
         }
         let (nonce, signature) = (caller.nonce.clone(), caller.signature.clone());
         let proof = Proof { time_ms: caller.time_ms, nonce, signature, body: body.clone() };
-        book.add(Backup { number, time_ms, machine, proof });
+        book.add(Backup { number, time_ms, machine, keep: false, trashed: None, proof });
         Ok(())
     };
     vault.registry.change(vault, app, confirm).await?;
     // Also when it was confirmed before, because the vault may have stopped just before this.
     if new {
-        fs::remove_file(marker_path(&vault.data, app)).await.map_err(io)?;
+        forget(vault, app).await.map_err(io)?;
         vault.runs.clear(app);
     }
     Ok(())
@@ -392,5 +438,45 @@ mod tests {
         assert_eq!(runs.require_open("site", "m1"), Err((StatusCode::CONFLICT, "no backup is open for this app")));
         runs.set("site", "m1", Phase::Open);
         assert_eq!(runs.require_open("site", "m2"), Err(BUSY));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn data_is_only_deleted_while_nobody_uses_it() {
+        let runs = Runs::default();
+        assert!(runs.close("site"));
+        assert!(!runs.close("site"));
+        assert_eq!(next(&runs, "site", "m1"), Ok(Next::Wait));
+        assert_eq!(runs.reading("site", "m1").unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(runs.require_open("site", "m1").is_err());
+        runs.clear("site");
+
+        runs.reading("site", "m1").unwrap(); // a restore
+        assert!(!runs.close("site"));
+        tokio::time::advance(LEASE).await;
+        assert!(runs.close("site"));
+        runs.clear("site");
+
+        runs.set("site", "m1", Phase::Open);
+        runs.reading("site", "m1").unwrap(); // part of its backup
+        assert!(!runs.close("site"));
+        runs.clear("site");
+        assert!(runs.close("site"));
+        runs.clear("site");
+
+        runs.set("site", "m1", Phase::Open); // and it never comes back
+        tokio::time::advance(LEASE).await;
+        assert!(!runs.close("site"));
+        tokio::time::advance(ABANDONED).await;
+        assert!(runs.close("site"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_keeps_the_data_also_after_a_backup_of_the_same_machine_that_was_cut_short() {
+        let runs = Runs::default();
+        runs.set("site", "m1", Phase::Open);
+        tokio::time::advance(ABANDONED).await;
+        runs.reading("site", "m1").unwrap();
+        assert!(!runs.close("site"));
+        tokio::time::advance(LEASE).await;
+        assert!(runs.close("site"));
     }
 }

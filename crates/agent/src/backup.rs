@@ -34,7 +34,7 @@ fn lock(config: &Config, name: &str) -> Result<File> {
     let file = File::create(config.state.join(format!("{name}.lock")))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => bail!("a backup of {name} is already running"),
+        Err(TryLockError::WouldBlock) => bail!("a backup or a restore of {name} is already running"),
         Err(TryLockError::Error(e)) => Err(e.into()),
     }
 }
@@ -164,12 +164,20 @@ pub async fn list(config: &Config, name: &str, json: bool) -> Result<ExitCode> {
                 "label": label,
                 "warnings": warnings,
                 "verified": verified,
+                "keep": backup.keep,
+                "trashed": backup.trashed,
             }));
         } else {
             let warnings = if warnings { "  (some files could not be read)" } else { "" };
             let verified = if verified { "" } else { "  (signature not verified)" };
+            let keep = if backup.keep { "  (keep)" } else { "" };
+            let trashed = if backup.trashed.is_some() { "  (in the trash)" } else { "" };
             let (number, time) = (backup.number, local_time(backup.time_ms));
-            println!("{number:>5}  {time}  {}  {}{warnings}{verified}", backup.machine, label.unwrap_or_default());
+            println!(
+                "{number:>5}  {time}  {}  {}{warnings}{verified}{keep}{trashed}",
+                backup.machine,
+                label.unwrap_or_default()
+            );
         }
     }
     if json {
@@ -177,6 +185,13 @@ pub async fn list(config: &Config, name: &str, json: bool) -> Result<ExitCode> {
     } else if backups.is_empty() {
         println!("{name} has no backups yet");
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub async fn keep(config: &Config, name: &str, number: u64) -> Result<ExitCode> {
+    config.app(name)?;
+    Link::new(config)?.keep(name, number).await?;
+    say(format!("Backup {number} of {name} stays until the owner of the server decides otherwise"));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -189,10 +204,13 @@ pub async fn restore(
     unverified: bool,
 ) -> Result<ExitCode> {
     let app = config.app(name)?;
+    // Not next to a backup: for the server the reads of the restore would be those of the backup, and it could
+    // delete old data as soon as the backup is done.
+    let _lock = lock(config, name)?;
     let link = Link::new(config)?;
     let backups = link.backups(name).await?;
     let backup = match number {
-        None => backups.last().with_context(|| format!("{name} has no backups yet"))?,
+        None => backups.iter().rfind(|b| b.trashed.is_none()).with_context(|| format!("{name} has no backups yet"))?,
         Some(n) => backups.iter().find(|b| b.number == n).with_context(|| format!("{name} has no backup {n}"))?,
     };
     if !unverified {

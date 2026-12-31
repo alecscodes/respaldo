@@ -156,6 +156,10 @@ impl Link {
         self.ask(Method::POST, &target, serde_json::to_string(finish)?).await.map(drop)
     }
 
+    pub async fn keep(&self, app: &str, number: u64) -> Result<()> {
+        self.ask(Method::POST, &format!("/{app}/backups/{number}/keep"), String::new()).await.map(drop)
+    }
+
     /// The confirmed backups, oldest first.
     pub async fn backups(&self, app: &str) -> Result<Vec<Backup>> {
         let (_, answer) = self.ask(Method::GET, &format!("/{app}/backups"), String::new()).await?;

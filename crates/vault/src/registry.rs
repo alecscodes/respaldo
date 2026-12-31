@@ -1,17 +1,24 @@
 //! The backups the vault has confirmed, one file per app. What is not here does not count as a backup.
 
-use crate::{Res, Vault, io, store};
+use crate::{
+    Fail, Res, Vault, io,
+    retention::{Policy, surplus},
+    store,
+};
 use anyhow::{Context, ensure};
 use axum::http::StatusCode;
-use respaldo_protocol::Backup;
+use respaldo_protocol::{Backup, Finish, Trashed, TrashedBy};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::sync::Mutex;
 
+const NO_APP: Fail = (StatusCode::NOT_FOUND, "there is no such app");
 const VERSION: u32 = 1;
+const TRASH_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,11 +28,14 @@ pub struct Book {
     /// cannot finish the run of another one.
     pub next: u64,
     pub backups: Vec<Backup>,
+    /// Snapshots on disk that belong to no backup, and their age in milliseconds: from a run that was cut
+    /// short, or from a backup that has left the trash.
+    loose: HashMap<String, u64>,
 }
 
 impl Default for Book {
     fn default() -> Self {
-        Self { version: VERSION, next: 1, backups: vec![] }
+        Self { version: VERSION, next: 1, backups: vec![], loose: HashMap::new() }
     }
 }
 
@@ -34,9 +44,70 @@ impl Book {
         self.backups.push(backup);
     }
 
+    /// Moves to the trash what the policy no longer needs, and out of it what was there for 7 days.
+    /// Returns the numbers of both. `snapshots` are those on disk.
+    pub fn clean(&mut self, policy: Policy, passed: Duration, snapshots: Vec<String>) -> (Vec<u64>, Vec<u64>) {
+        let passed = passed.as_millis() as u64;
+        let surplus = surplus(&self.backups, policy);
+        let (mut added, mut gone) = (vec![], vec![]);
+        for backup in &mut self.backups {
+            let needed = !surplus.contains(&backup.number);
+            backup.trashed = match backup.trashed.take() {
+                // The policy may have changed, or the owner deleted others.
+                Some(Trashed { by: TrashedBy::Retention, .. }) if needed => None,
+                None if needed => None,
+                None => {
+                    added.push(backup.number);
+                    Some(Trashed { age_ms: 0, by: TrashedBy::Retention })
+                }
+                Some(trashed) => Some(Trashed { age_ms: trashed.age_ms + passed, ..trashed }),
+            };
+            if backup.trashed.as_ref().is_some_and(|t| t.age_ms >= TRASH_MS) {
+                gone.push(backup.number);
+            }
+        }
+        for backup in self.backups.extract_if(.., |b| gone.contains(&b.number)) {
+            self.loose.extend(snapshots_of(&backup).map(|id| (id, TRASH_MS)));
+        }
+        self.loose.values_mut().for_each(|age| *age = age.saturating_add(passed));
+        for id in snapshots {
+            self.loose.entry(id).or_insert(0);
+        }
+        let used: HashSet<String> = self.backups.iter().flat_map(snapshots_of).collect();
+        self.loose.retain(|id, _| !used.contains(id));
+        (added, gone)
+    }
+
+    /// The snapshots that can be deleted.
+    pub fn expired(&self) -> Vec<String> {
+        self.loose.iter().filter(|(_, age)| **age >= TRASH_MS).map(|(id, _)| id.clone()).collect()
+    }
+
+    pub fn deleted(&mut self, snapshots: &[String]) {
+        self.loose.retain(|id, _| !snapshots.contains(id));
+    }
+
+    /// Machines may do this too. Only the owner can undo it.
+    pub fn keep(&mut self, number: u64) -> Res<()> {
+        let backup = self.find(number)?;
+        if backup.trashed.is_some() {
+            return Err((StatusCode::CONFLICT, "this backup is in the trash"));
+        }
+        backup.keep = true;
+        Ok(())
+    }
+
+    pub fn find(&mut self, number: u64) -> Res<&mut Backup> {
+        self.backups.iter_mut().find(|b| b.number == number).ok_or((StatusCode::NOT_FOUND, "there is no such backup"))
+    }
+
     async fn save(&self, data: &Path, app: &str) -> std::io::Result<()> {
         store::replace(&path(data, app), &serde_json::to_vec(self)?).await
     }
+}
+
+fn snapshots_of(backup: &Backup) -> impl Iterator<Item = String> + use<> {
+    Finish::parse(&backup.proof.body).expect("checked when it was confirmed").parts.into_values()
 }
 
 /// Every change goes through this lock, so that two of them never write the same file at once.
@@ -58,6 +129,8 @@ impl Registry {
                 Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
             };
             ensure!(book.version == VERSION, "{} was written by another version of the vault", path.display());
+            let readable = |b: &Backup| Finish::parse(&b.proof.body).is_some();
+            ensure!(book.backups.iter().all(readable), "{} is damaged", path.display());
             // Going on with an empty folder, such as a disk that is not mounted, would start all over in it.
             ensure!(set_up || book.backups.is_empty(), "{} is missing, but it had backups", repo.display());
             books.insert(app.clone(), book);
@@ -66,8 +139,9 @@ impl Registry {
     }
 
     /// The backups of an app as JSON, oldest first.
-    pub async fn list(&self, app: &str) -> String {
-        serde_json::to_string(&self.0.lock().await[app].backups).expect("plain data")
+    pub async fn list(&self, app: &str) -> Res<String> {
+        let books = self.0.lock().await;
+        Ok(serde_json::to_string(&books.get(app).ok_or(NO_APP)?.backups).expect("plain data"))
     }
 
     /// The number that the last run got.
@@ -83,7 +157,7 @@ impl Registry {
     /// Changes the book of an app, on disk first. If `change` fails, nothing changes.
     pub async fn change<T>(&self, vault: &Vault, app: &str, change: impl FnOnce(&mut Book) -> Res<T>) -> Res<T> {
         let mut books = self.0.lock().await;
-        let book = books.get_mut(app).ok_or((StatusCode::NOT_FOUND, "there is no such app"))?;
+        let book = books.get_mut(app).ok_or(NO_APP)?;
         let mut changed = book.clone();
         let result = change(&mut changed)?;
         if changed != *book {
@@ -92,5 +166,83 @@ impl Registry {
             *book = changed;
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use respaldo_protocol::Proof;
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    fn id(n: u64) -> String {
+        format!("{n:064x}")
+    }
+
+    /// Backups 1 to `count`, one a day.
+    fn book(count: u64) -> Book {
+        let mut book = Book::default();
+        for n in 1..=count {
+            let body = format!(r#"{{"number":1,"parts":{{"files":"{}"}},"warnings":false}}"#, id(n));
+            let proof = Proof { time_ms: 0, nonce: String::new(), signature: String::new(), body };
+            let time_ms = n * 24 * 60 * 60 * 1000;
+            book.add(Backup { number: n, time_ms, machine: "m1".into(), keep: false, trashed: None, proof });
+        }
+        book
+    }
+
+    #[test]
+    fn a_backup_is_deleted_after_7_days_in_the_trash() {
+        let mut book = book(9);
+        let on_disk = || (1..=9).map(id).collect();
+        let policy = Policy::default();
+        // Day 3 is Sunday 4 January 1970, so week 1 keeps it, and 9 days keep 3 to 9.
+        assert_eq!(book.clean(policy, HOUR, on_disk()), (vec![1, 2], vec![]));
+        for _ in 0..7 * 24 - 1 {
+            assert_eq!(book.clean(policy, HOUR, on_disk()), (vec![], vec![]));
+        }
+        assert_eq!(book.expired(), Vec::<String>::new());
+        assert_eq!(book.clean(policy, HOUR, on_disk()), (vec![], vec![1, 2]));
+        let mut expired = book.expired();
+        expired.sort();
+        assert_eq!(expired, [id(1), id(2)]);
+        book.deleted(&expired);
+        assert_eq!(book.expired(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_snapshot_without_a_backup_is_deleted_after_7_days() {
+        let (mut book, policy) = (book(1), Policy::default());
+        let on_disk = || vec![id(1), id(50)];
+        for _ in 0..=7 * 24 {
+            assert_eq!(book.expired(), Vec::<String>::new());
+            book.clean(policy, HOUR, on_disk());
+        }
+        assert_eq!(book.expired(), [id(50)]);
+    }
+
+    #[test]
+    fn a_snapshot_that_is_confirmed_late_stays() {
+        let (mut book, policy) = (book(1), Policy::default());
+        book.clean(policy, HOUR, vec![id(1), id(2)]);
+        book.add(super::tests::book(2).backups.remove(1));
+        book.clean(policy, 1000 * HOUR, vec![id(1), id(2)]);
+        assert_eq!(book.expired(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_changed_policy_takes_backups_out_of_the_trash_again() {
+        let mut book = book(9);
+        let on_disk = || (1..=9).map(id).collect();
+        assert_eq!(book.clean(Policy::default(), HOUR, on_disk()), (vec![1, 2], vec![]));
+        assert_eq!(book.clean(Policy::default(), HOUR, on_disk()), (vec![], vec![]));
+        assert_eq!(
+            book.backups[0].trashed,
+            Some(Trashed { age_ms: HOUR.as_millis() as u64, by: TrashedBy::Retention })
+        );
+        let more = serde_json::from_str(r#"{"daily":9,"weekly":0,"monthly":0}"#).unwrap();
+        assert_eq!(book.clean(more, HOUR, on_disk()), (vec![], vec![]));
+        assert_eq!(book.backups[0].trashed, None);
     }
 }
