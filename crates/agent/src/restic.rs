@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{
     process::{Child, Command},
-    signal::unix::{SignalKind, signal},
+    signal::unix::{Signal, SignalKind, signal},
 };
 
 const MB: u64 = 1 << 20;
@@ -23,15 +23,14 @@ const MB: u64 = 1 << 20;
 pub enum Space {
     Plenty,
     Tight,
-    TooLittle,
 }
 
 impl Space {
-    fn from_free(bytes: u64) -> Self {
-        match bytes {
-            b if b >= 512 * MB => Self::Plenty,
-            b if b >= 70 * MB => Self::Tight,
-            _ => Self::TooLittle,
+    fn from_free(bytes: u64) -> Option<Self> {
+        match bytes / MB {
+            512.. => Some(Self::Plenty),
+            70.. => Some(Self::Tight),
+            _ => None,
         }
     }
 
@@ -39,7 +38,7 @@ impl Space {
     pub fn options(&self) -> &'static [&'static str] {
         match self {
             Self::Plenty => &[],
-            _ => &["--no-cache", "--option", "rest.connections=1"],
+            Self::Tight => &["--no-cache", "--option", "rest.connections=1"],
         }
     }
 }
@@ -54,14 +53,13 @@ fn free_bytes(path: &Path) -> Result<u64> {
 
 pub fn space(config: &Config) -> Result<Space> {
     let free = free_bytes(&config.state)?;
-    let space = Space::from_free(free);
-    ensure!(
-        space != Space::TooLittle,
-        "only {} MB are free where {} is, and a backup needs at least 70 MB of temporary space",
-        free / MB,
-        config.state.display()
-    );
-    Ok(space)
+    Space::from_free(free).with_context(|| {
+        let folder = config.state.display();
+        format!(
+            "only {} MB are free where {folder} is, and a backup needs at least 70 MB of temporary space",
+            free / MB
+        )
+    })
 }
 
 pub fn command(config: &Config, app: &App, socket: &Socket, name: &str) -> Result<Command> {
@@ -69,6 +67,8 @@ pub fn command(config: &Config, app: &App, socket: &Socket, name: &str) -> Resul
     private_dir(&temporary)?;
     let mut command = Command::new(&config.restic);
     command
+        // The agent watches the connection itself, and for longer than the 5 minutes restic allows.
+        .args(["--stuck-request-timeout", "1h"])
         .env("RESTIC_REPOSITORY", socket.repository(name))
         // A file, because other users can see the command line of a process.
         .env("RESTIC_PASSWORD_FILE", &app.password_file)
@@ -96,17 +96,29 @@ pub fn spawn(command: &mut Command) -> Result<Child> {
     command.spawn().with_context(|| format!("cannot run {}", program.display()))
 }
 
-/// Waits for restic and passes on a request to stop, so that it can leave things tidy.
-pub async fn wait(child: &mut Child) -> Result<ExitStatus> {
-    let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
+/// The user pressed Ctrl+C, or the system asks this program to end.
+pub struct Stop(Signal, Signal);
+
+impl Stop {
+    pub fn listen() -> Result<Self> {
+        Ok(Self(signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?))
+    }
+
+    pub async fn requested(&mut self) {
+        tokio::select! { _ = self.0.recv() => {}, _ = self.1.recv() => {} }
+    }
+}
+
+/// Waits for restic. A request to stop is passed on, so that restic can leave things tidy.
+pub async fn wait(child: &mut Child, stop: &mut Stop) -> Result<ExitStatus> {
     loop {
         tokio::select! {
             status = child.wait() => return Ok(status?),
-            _ = term.recv() => {}
-            _ = int.recv() => {}
-        }
-        if let Some(id) = child.id() {
-            unsafe { libc::kill(id as libc::pid_t, libc::SIGINT) };
+            () = stop.requested() => {
+                if let Some(id) = child.id() {
+                    unsafe { libc::kill(id as libc::pid_t, libc::SIGINT) };
+                }
+            }
         }
     }
 }
@@ -117,9 +129,9 @@ mod tests {
 
     #[test]
     fn a_full_disk_changes_how_restic_runs() {
-        assert_eq!(Space::from_free(512 * MB), Space::Plenty);
-        assert_eq!(Space::from_free(512 * MB - 1), Space::Tight);
-        assert_eq!(Space::from_free(70 * MB), Space::Tight);
-        assert_eq!(Space::from_free(70 * MB - 1), Space::TooLittle);
+        assert_eq!(Space::from_free(512 * MB), Some(Space::Plenty));
+        assert_eq!(Space::from_free(512 * MB - 1), Some(Space::Tight));
+        assert_eq!(Space::from_free(70 * MB), Some(Space::Tight));
+        assert_eq!(Space::from_free(70 * MB - 1), None);
     }
 }

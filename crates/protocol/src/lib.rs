@@ -2,7 +2,11 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fmt::Display,
+    io::Write,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 /// How far apart the clocks of a machine and the vault may be.
 pub const WINDOW_MS: u64 = 300_000;
@@ -26,8 +30,8 @@ pub struct Signed<'a> {
     pub machine: &'a str,
     pub time_ms: u64,
     pub nonce: &'a str,
-    /// SHA-256 of the body, in lowercase hex.
-    pub body: &'a str,
+    /// SHA-256 in lowercase hex.
+    pub body_hash: &'a str,
 }
 
 impl Signed<'_> {
@@ -35,7 +39,7 @@ impl Signed<'_> {
         let time = self.time_ms.to_string();
         let mut out = b"respaldo-req-v1".to_vec();
         // Lengths are included so that two different requests can never produce the same message.
-        for part in [self.method, self.target, self.machine, &time, self.nonce, self.body] {
+        for part in [self.method, self.target, self.machine, &time, self.nonce, self.body_hash] {
             out.extend((part.len() as u32).to_be_bytes());
             out.extend(part.as_bytes());
         }
@@ -53,6 +57,17 @@ impl Signed<'_> {
         };
         array::<64>(signature).is_some_and(|s| key.verify_strict(&self.message(), &Signature::from_bytes(&s)).is_ok())
     }
+}
+
+/// Like `println!`, which panics when the disk is full or the terminal is gone. A backup that is done must
+/// not be reported as failed because of that.
+pub fn say(text: impl Display) {
+    let _ = writeln!(std::io::stdout(), "{text}");
+}
+
+/// The same for problems.
+pub fn warn(text: impl Display) {
+    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 fn array<const N: usize>(text: &str) -> Option<[u8; N]> {
@@ -79,7 +94,7 @@ mod tests {
     use super::*;
 
     fn request<'a>() -> Signed<'a> {
-        Signed { method: "POST", target: "/site/data/ab", machine: "m1", time_ms: 1, nonce: "n", body: "b" }
+        Signed { method: "POST", target: "/site/data/ab", machine: "m1", time_ms: 1, nonce: "n", body_hash: "b" }
     }
 
     #[test]
@@ -94,7 +109,7 @@ mod tests {
             Signed { machine: "m2", ..request() },
             Signed { time_ms: 2, ..request() },
             Signed { nonce: "o", ..request() },
-            Signed { body: "c", ..request() },
+            Signed { body_hash: "c", ..request() },
         ] {
             assert!(!changed.verify(&public, &signature));
         }

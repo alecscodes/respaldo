@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
-use respaldo_protocol::{MAX_BODY, sha256_hex};
+use respaldo_protocol::MAX_BODY;
 use sha2::{Digest, Sha256};
 use std::{
     io::SeekFrom,
@@ -18,6 +18,7 @@ use tokio::{
     fs,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
 };
+use tokio_util::io::ReaderStream;
 
 /// Where files wait until they are complete.
 pub struct Uploads {
@@ -38,14 +39,6 @@ impl Uploads {
 }
 
 pub async fn write(vault: &Vault, path: &Path, want: &str, body: Body) -> Res<Response> {
-    if let Ok(existing) = fs::read(path).await {
-        // A retry after a lost answer is fine. Different content is not.
-        return if sha256_hex(&existing) == want {
-            Ok(StatusCode::OK.into_response())
-        } else {
-            Err(deny("already exists"))
-        };
-    }
     let temporary = vault.uploads.folder.join(vault.uploads.next.fetch_add(1, Ordering::Relaxed).to_string());
     let result = receive(&temporary, path, want, body).await;
     let _ = fs::remove_file(&temporary).await;
@@ -68,14 +61,56 @@ async fn receive(temporary: &Path, path: &Path, want: &str, body: Body) -> Res<(
     if hex::encode(hash.finalize()) != want {
         return Err((StatusCode::BAD_REQUEST, "the content was damaged on the way"));
     }
+    file.flush().await.map_err(io)?; // `sync_all` alone does not report that the last write has failed
     file.sync_all().await.map_err(io)?;
     match fs::hard_link(temporary, path).await {
-        // The same file arrived twice at once. The name is its hash, so both are equal.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.ends_with(want) => {}
+        // A retry after a lost answer is fine. Different content is not.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if hash_file(path.into()).await.map_err(io)? != want {
+                return Err(deny("already exists"));
+            }
+        }
         other => other.map_err(io)?,
     }
-    let folder = path.parent().expect("a file has a folder");
-    fs::File::open(folder).await.map_err(io)?.sync_all().await.map_err(io)
+    sync_folder(path).await.map_err(io)
+}
+
+async fn hash_file(path: PathBuf) -> std::io::Result<String> {
+    tokio::task::spawn_blocking(move || {
+        let mut hash = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+        Ok(hex::encode(hash.finalize()))
+    })
+    .await?
+}
+
+/// Makes a new name survive a power cut.
+async fn sync_folder(path: &Path) -> std::io::Result<()> {
+    fs::File::open(path.parent().expect("a file has a folder")).await?.sync_all().await
+}
+
+/// Replaces a file of the vault itself. After a power cut the old or the new content is there, never a part.
+pub async fn replace(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let temporary = path.with_added_extension("new");
+    let mut file = fs::File::create(&temporary).await?;
+    file.write_all(content).await?;
+    file.flush().await?;
+    file.sync_all().await?;
+    fs::rename(&temporary, path).await?;
+    sync_folder(path).await
+}
+
+/// The names of the files in a folder. None if it is not there.
+pub async fn names(folder: &Path) -> std::io::Result<Vec<String>> {
+    let mut entries = match fs::read_dir(folder).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        entries => entries?,
+    };
+    let mut names = vec![];
+    while let Some(entry) = entries.next_entry().await? {
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    Ok(names)
 }
 
 pub async fn size(path: &Path) -> Res<Response> {
@@ -95,9 +130,8 @@ pub async fn read(path: &Path, range: Option<&str>) -> Res<Response> {
         }
     };
     file.seek(SeekFrom::Start(start)).await.map_err(io)?;
-    let mut content = Vec::with_capacity((end - start) as usize);
-    file.take(end - start).read_to_end(&mut content).await.map_err(io)?;
-    Ok((code, content).into_response())
+    let content = Body::from_stream(ReaderStream::with_capacity(file.take(end - start), 256 << 10));
+    Ok((code, [(header::CONTENT_LENGTH, end - start)], content).into_response())
 }
 
 /// `bytes=a-b` or `bytes=a-`, as a start and an exclusive end.

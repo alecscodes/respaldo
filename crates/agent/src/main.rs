@@ -8,6 +8,7 @@ mod terms;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use respaldo_protocol::warn;
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
@@ -71,7 +72,7 @@ async fn main() -> ExitCode {
     match run(args).await {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("respaldo: {e:#}");
+            warn(format!("respaldo: {e:#}"));
             ExitCode::FAILURE
         }
     }

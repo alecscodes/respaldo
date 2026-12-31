@@ -1,7 +1,7 @@
 //! The signed connection to the server, and the private socket restic uses to reach it.
 
 use crate::config::Config;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
@@ -11,20 +11,36 @@ use axum::{
 };
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
-use respaldo_protocol::{H_BODY, H_MACHINE, H_NONCE, H_SIGNATURE, H_TIME, MAX_BODY, Signed, now_ms, sha256_hex};
+use respaldo_protocol::{H_BODY, H_MACHINE, H_NONCE, H_SIGNATURE, H_TIME, MAX_BODY, Signed, now_ms, sha256_hex, warn};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
+use tokio::time::{Instant, timeout};
+
+/// How long to keep trying when the server or the network is down. Restic gives up on its own when
+/// it cannot renew its lock for 22 minutes.
+const PATIENCE: Duration = Duration::from_secs(20 * 60);
+/// How long the server may be silent.
+const SILENCE: Duration = Duration::from_secs(60);
+/// The slowest connection that still works, in bytes per second. The pieces that restic sends at the same
+/// time share it. A connection that is dead ends much sooner, because its data is not acknowledged.
+const SLOWEST: u64 = 32 << 10;
+const AT_ONCE: u64 = 5;
 
 pub struct Link {
     server: String,
     machine: String,
     key: SigningKey,
     http: reqwest::Client,
-    /// How long to keep trying when the server or the network is down.
-    patience: Duration,
+    /// Set after the first request that ran out of patience, so that the others do not wait as long.
+    gave_up: AtomicBool,
+    /// Only the first problem is worth telling. The others follow from it.
+    told: Once,
 }
 
 type Answer = (StatusCode, HeaderMap, Bytes);
@@ -33,29 +49,33 @@ impl Link {
     pub fn new(config: &Config) -> Result<Arc<Self>> {
         let mut http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none());
         if config.server.starts_with("http://") {
             http = http.no_proxy(); // the server is this machine
         }
-        let minutes = std::env::var("RESPALDO_RETRY_MINUTES").ok().and_then(|m| m.parse().ok()).unwrap_or(30);
         Ok(Arc::new(Self {
             server: config.server.clone(),
             machine: config.machine.clone(),
             key: config.key.clone(),
             http: http.build()?,
-            patience: Duration::from_secs(minutes * 60),
+            gave_up: AtomicBool::new(false),
+            told: Once::new(),
         }))
     }
 
-    async fn once(&self, method: &Method, target: &str, headers: &HeaderMap, body: &Bytes) -> reqwest::Result<Answer> {
+    async fn once(
+        &self,
+        method: &Method,
+        target: &str,
+        headers: &HeaderMap,
+        body: &Bytes,
+        body_hash: &str,
+    ) -> Result<Answer> {
         let mut random = [0; 16];
         OsRng.fill_bytes(&mut random);
-        let (nonce, hash) = (hex::encode(random), sha256_hex(body));
-        // Every attempt is signed again, after the hash, which takes a moment for large files.
-        let time_ms = now_ms();
+        let (nonce, time_ms) = (hex::encode(random), now_ms());
         let signed =
-            Signed { method: method.as_str(), target, machine: &self.machine, time_ms, nonce: &nonce, body: &hash };
+            Signed { method: method.as_str(), target, machine: &self.machine, time_ms, nonce: &nonce, body_hash };
         let mut request = self
             .http
             .request(method.clone(), format!("{}{target}", self.server))
@@ -63,28 +83,36 @@ impl Link {
             .header(H_MACHINE, &self.machine)
             .header(H_TIME, time_ms)
             .header(H_NONCE, &nonce)
-            .header(H_BODY, &hash);
+            .header(H_BODY, body_hash);
         for name in [header::RANGE, header::ACCEPT] {
             if let Some(value) = headers.get(&name) {
                 request = request.header(name, value);
             }
         }
-        let answer = request.body(body.clone()).send().await?;
-        let (status, headers) = (answer.status(), answer.headers().clone());
-        Ok((status, headers, answer.bytes().await?))
+        let sending = SILENCE + Duration::from_secs(AT_ONCE * body.len() as u64 / SLOWEST);
+        let mut answer = timeout(sending, request.body(body.clone()).send()).await.context("no answer in time")??;
+        let (status, headers, mut content) = (answer.status(), answer.headers().clone(), Vec::new());
+        while let Some(chunk) = timeout(SILENCE, answer.chunk()).await.context("the answer stopped halfway")?? {
+            ensure!(content.len() + chunk.len() <= MAX_BODY, "the answer is too large");
+            content.extend_from_slice(&chunk);
+        }
+        Ok((status, headers, content.into()))
     }
 
     /// Tries until the server gives a real answer. A dropped connection or a restart is not one.
     async fn send(&self, method: Method, target: &str, headers: &HeaderMap, body: Bytes) -> Result<Answer> {
-        let (start, mut wait) = (Instant::now(), Duration::from_millis(200));
+        let (start, mut wait, body_hash) = (Instant::now(), Duration::from_millis(200), sha256_hex(&body));
         loop {
-            let problem = match self.once(&method, target, headers, &body).await {
+            // Every attempt is signed again, because the vault accepts a signature only once.
+            let problem = match self.once(&method, target, headers, &body, &body_hash).await {
+                Ok(answer) if answer.0 == StatusCode::INSUFFICIENT_STORAGE => return Ok(answer),
                 Ok(answer) if !answer.0.is_server_error() && answer.0 != StatusCode::TOO_EARLY => return Ok(answer),
                 Ok((status, _, text)) => format!("the server answered {status}: {}", String::from_utf8_lossy(&text)),
-                Err(e) => format!("{:#}", anyhow::Error::from(e)),
+                Err(e) => format!("{e:#}"),
             };
-            if start.elapsed() + wait > self.patience {
-                bail!("gave up after {} minutes: {problem}", self.patience.as_secs() / 60);
+            if self.gave_up.load(Ordering::Relaxed) || start.elapsed() + wait > PATIENCE {
+                self.gave_up.store(true, Ordering::Relaxed);
+                bail!("gave up after {} minutes: {problem}", PATIENCE.as_secs() / 60);
             }
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(15));
@@ -151,6 +179,11 @@ async fn forward(State(link): State<Arc<Link>>, request: Request) -> Response {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     match link.send(parts.method, &parts.uri.to_string(), &parts.headers, body).await {
+        // Restic would go on trying for 15 minutes, unless it gets a code that it takes as final.
+        Ok((status @ (StatusCode::CONFLICT | StatusCode::INSUFFICIENT_STORAGE), _, text)) => {
+            link.told.call_once(|| warn(format!("respaldo: the server refused: {}", String::from_utf8_lossy(&text))));
+            if status == StatusCode::CONFLICT { StatusCode::FORBIDDEN } else { status }.into_response()
+        }
         Ok((status, headers, body)) => {
             let mut response = Response::builder().status(status);
             for name in [header::CONTENT_TYPE, header::CONTENT_LENGTH] {
@@ -161,8 +194,29 @@ async fn forward(State(link): State<Arc<Link>>, request: Request) -> Response {
             response.body(Body::from(body)).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
         }
         Err(e) => {
-            eprintln!("respaldo: {e:#}");
-            StatusCode::BAD_GATEWAY.into_response()
+            link.told.call_once(|| warn(format!("respaldo: {e:#}")));
+            StatusCode::FORBIDDEN.into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn it_keeps_trying_for_20_minutes_and_then_gives_up() {
+        let link = Link {
+            server: "http://127.0.0.1:1".into(), // nothing listens there
+            machine: "m1".into(),
+            key: SigningKey::from_bytes(&[7; 32]),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            gave_up: AtomicBool::new(false),
+            told: Once::new(),
+        };
+        let start = Instant::now();
+        let error = link.post("/site/run/begin").await.unwrap_err().to_string();
+        assert!(error.starts_with("gave up after 20 minutes"), "{error}");
+        assert!((1180..=1200).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
     }
 }

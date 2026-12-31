@@ -4,6 +4,8 @@ Self-hosted backups: `crates/agent` (the `respaldo` command), `crates/vault` (st
 
 ## Rules
 
+- Follow the [code quality standards](docs/code-quality-standards.md). Where they differ from this file, this file wins.
+- Every change is a draft pull request that explains all the code added, changed and deleted. Only the owner merges.
 - **Never lose or falsely report a backup.** If a change trades safety for speed or convenience, keep safety.
 - Machines never get a way to delete or replace data. Deleting belongs to the vault alone.
 - The vault trusts nothing it is told: it checks signatures, hashes, names and whose run is open.

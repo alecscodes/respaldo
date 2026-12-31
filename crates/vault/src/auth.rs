@@ -1,38 +1,58 @@
 //! Who is calling, and may they touch this app?
 
 use crate::{Fail, Res, Vault, deny};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{StatusCode, request::Parts};
 use respaldo_protocol::{H_BODY, H_MACHINE, H_NONCE, H_SIGNATURE, H_TIME, Signed, WINDOW_MS, now_ms};
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Mutex,
+};
 
 pub struct Caller {
     pub machine: String,
-    /// The hash the machine signed for the body. The store checks it while receiving.
-    pub body: String,
+    pub time_ms: u64,
+    /// What the machine signed for the body. The store checks it while receiving.
+    pub body_hash: String,
 }
 
-/// One-time numbers already seen, with the time they were signed.
+/// Enough for 160 requests a second from one machine. A machine that sends more only slows itself down.
+const MOST_NONCES: usize = 100_000;
+const NONCE_LENGTH: usize = 32;
+
+/// One-time numbers each machine already used, after the time they were signed.
 #[derive(Default)]
-pub struct Nonces(Mutex<HashMap<(String, String), u64>>);
+pub struct Nonces(Mutex<HashMap<String, BTreeSet<(u64, String)>>>);
 
 impl Nonces {
-    /// False if this machine already used this number.
-    fn claim(&self, machine: &str, nonce: &str, time: u64, now: u64) -> bool {
-        let mut seen = self.0.lock().expect("nonce table");
-        if seen.len() >= 50_000 {
-            seen.retain(|_, t| t.abs_diff(now) <= WINDOW_MS);
+    fn claim(&self, machine: &str, nonce: &str, time: u64, now: u64) -> Res<()> {
+        let mut machines = self.0.lock().expect("nonce table");
+        let seen = machines.entry(machine.into()).or_default();
+        while seen.first().is_some_and(|(time, _)| time + WINDOW_MS < now) {
+            seen.pop_first(); // too old to be accepted again
         }
-        seen.insert((machine.into(), nonce.into()), time).is_none()
+        let number = (time, nonce.to_string());
+        if seen.contains(&number) {
+            return Err(deny("already used"));
+        }
+        if seen.len() >= MOST_NONCES {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "too many requests, try again later"));
+        }
+        seen.insert(number);
+        Ok(())
     }
 }
 
-pub fn check(vault: &Vault, method: &Method, target: &str, app: &str, headers: &HeaderMap) -> Res<Caller> {
+pub fn check(vault: &Vault, request: &Parts, app: &str) -> Res<Caller> {
     const UNSIGNED: Fail = deny("not signed");
-    let header = |name| headers.get(name).and_then(|v| v.to_str().ok()).ok_or(UNSIGNED);
-    let (id, nonce, body) = (header(H_MACHINE)?, header(H_NONCE)?, header(H_BODY)?);
+    let header = |name| request.headers.get(name).and_then(|v| v.to_str().ok()).ok_or(UNSIGNED);
+    let (id, nonce, body_hash) = (header(H_MACHINE)?, header(H_NONCE)?, header(H_BODY)?);
+    if nonce.len() != NONCE_LENGTH {
+        return Err(UNSIGNED);
+    }
     let time_ms = header(H_TIME)?.parse().map_err(|_| UNSIGNED)?;
     let machine = vault.config.machines.get(id).ok_or(deny("unknown machine"))?;
-    let signed = Signed { method: method.as_str(), target, machine: id, time_ms, nonce, body };
+    let target = &request.uri.to_string();
+    let signed = Signed { method: request.method.as_str(), target, machine: id, time_ms, nonce, body_hash };
     if !signed.verify(&machine.public, header(H_SIGNATURE)?) {
         return Err(deny("bad signature"));
     }
@@ -48,10 +68,8 @@ pub fn check(vault: &Vault, method: &Method, target: &str, app: &str, headers: &
     if time_ms < vault.started {
         return Err((StatusCode::TOO_EARLY, "sign again"));
     }
-    if !vault.nonces.claim(id, nonce, time_ms, now) {
-        return Err(deny("already used"));
-    }
-    Ok(Caller { machine: id.into(), body: body.into() })
+    vault.nonces.claim(id, nonce, time_ms, now)?;
+    Ok(Caller { machine: id.into(), time_ms, body_hash: body_hash.into() })
 }
 
 #[cfg(test)]
@@ -61,8 +79,21 @@ mod tests {
     #[test]
     fn a_number_works_once_per_machine() {
         let nonces = Nonces::default();
-        assert!(nonces.claim("m1", "a", 1, 1));
-        assert!(!nonces.claim("m1", "a", 1, 1));
-        assert!(nonces.claim("m2", "a", 1, 1));
+        assert_eq!(nonces.claim("m1", "a", 1, 1), Ok(()));
+        assert_eq!(nonces.claim("m1", "a", 1, 1), Err(deny("already used")));
+        assert_eq!(nonces.claim("m2", "a", 1, 1), Ok(()));
+    }
+
+    #[test]
+    fn a_flood_from_one_machine_does_not_touch_the_others() {
+        let nonces = Nonces::default();
+        for i in 0..100_000 {
+            assert_eq!(nonces.claim("m1", &i.to_string(), 1, 1), Ok(()));
+        }
+        assert_eq!(nonces.claim("m1", "one more", 1, 1).unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(nonces.claim("m1", "0", 1, 1), Err(deny("already used")));
+        assert_eq!(nonces.claim("m2", "one more", 1, 1), Ok(()));
+        let later = 1 + 300_001;
+        assert_eq!(nonces.claim("m1", "one more", later, later), Ok(()));
     }
 }

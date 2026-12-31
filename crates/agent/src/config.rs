@@ -1,8 +1,9 @@
 //! The configuration of a machine, and the files that hold its secrets.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
+use reqwest::Url;
 use respaldo_protocol::valid_name;
 use serde::Deserialize;
 use std::{
@@ -103,31 +104,23 @@ pub fn keygen(config: &Path) -> Result<String> {
 }
 
 /// Plain HTTP is only fine when the traffic never leaves the machine.
-fn check_server(server: &str) -> Result<()> {
-    let rest = match server.split_once("://") {
-        Some(("https", rest)) => rest,
-        Some(("http", rest)) => {
-            let host = rest.rsplit_once(':').map_or(rest, |(host, _)| host);
-            ensure!(
-                ["127.0.0.1", "[::1]", "localhost"].contains(&host),
-                "the server address has to start with https://"
-            );
-            rest
-        }
-        _ => bail!("the server address has to start with https://"),
-    };
+fn server_address(text: &str) -> Result<String> {
+    let url = Url::parse(text).with_context(|| format!("{text:?} is not an address"))?;
+    let here = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+    ensure!(url.scheme() == "https" || url.scheme() == "http" && here, "the server address has to start with https://");
+    let origin = url.origin().ascii_serialization();
     ensure!(
-        !rest.is_empty() && !rest.contains(['/', '@', '?', '#']),
+        url.as_str() == format!("{origin}/"),
         "the server address is only a host, such as https://backup.example.com"
     );
-    Ok(())
+    Ok(origin)
 }
 
 pub fn load(path: &Path) -> Result<Config> {
     let text = fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let file: File = toml::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))?;
-    let server = file.server.trim_end_matches('/').to_string();
-    check_server(&server)?;
+    let server = server_address(&file.server)?;
+    ensure!(valid_name(&file.machine), "{:?} is not a valid machine name: use a-z, 0-9 and dashes", file.machine);
     let folder = path.parent().context("bad configuration path")?;
     let mut apps = file.apps;
     for (name, app) in &mut apps {
@@ -165,18 +158,20 @@ fn find_restic() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::check_server;
+    use super::server_address;
 
     #[test]
     fn only_https_leaves_the_machine() {
-        for good in [
-            "https://backup.example.com",
-            "https://1.2.3.4:8443",
-            "http://127.0.0.1:8900",
-            "http://localhost",
-            "http://[::1]:80",
+        for (given, used) in [
+            ("https://backup.example.com", "https://backup.example.com"),
+            ("https://backup.example.com/", "https://backup.example.com"),
+            ("https://1.2.3.4:8443", "https://1.2.3.4:8443"),
+            ("http://127.0.0.1:8900", "http://127.0.0.1:8900"),
+            ("http://localhost", "http://localhost"),
+            ("http://[::1]", "http://[::1]"),
+            ("http://[::1]:80", "http://[::1]"),
         ] {
-            assert!(check_server(good).is_ok(), "{good}");
+            assert_eq!(server_address(given).unwrap(), used);
         }
         for bad in [
             "http://backup.example.com",
@@ -187,8 +182,11 @@ mod tests {
             "x",
             "https://",
             "https://a/b",
+            "https://user@a",
+            "https://a?b",
+            "https://a#b",
         ] {
-            assert!(check_server(bad).is_err(), "{bad}");
+            assert!(server_address(bad).is_err(), "{bad}");
         }
     }
 }

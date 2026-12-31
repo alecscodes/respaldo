@@ -3,9 +3,10 @@
 use crate::{
     config::{Config, private_dir},
     link::{Link, Socket},
-    restic::{Space, command, space, spawn, wait},
+    restic::{Space, Stop, command, space, spawn, wait},
 };
 use anyhow::{Context, Result, bail, ensure};
+use respaldo_protocol::{say, warn};
 use serde::Deserialize;
 use std::{
     fs::{File, TryLockError},
@@ -27,14 +28,25 @@ struct Summary {
     total_duration: f64,
 }
 
+/// One command at a time per app. The system drops this lock when the process ends, whatever the reason.
+fn lock(config: &Config, name: &str) -> Result<File> {
+    let file = File::create(config.state.join(format!("{name}.lock")))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => bail!("a backup of {name} is already running"),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 pub async fn init(config: &Config, name: &str) -> Result<ExitCode> {
     let app = config.app(name)?;
+    let _lock = lock(config, name)?;
     let link = Link::new(config)?;
     link.create(name).await?;
-    let socket = Socket::open(link, &config.state)?;
+    let (socket, mut stop) = (Socket::open(link.clone(), &config.state)?, Stop::listen()?);
     let mut child = spawn(command(config, app, &socket, name)?.args(["init", "--quiet"]))?;
-    ensure!(wait(&mut child).await?.success(), "the app was not prepared");
-    println!("{name} is ready. Run: respaldo now {name}");
+    ensure!(wait(&mut child, &mut stop).await?.success(), "the app was not prepared");
+    say(format!("{name} is ready. Run: respaldo now {name}"));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -44,22 +56,16 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
         !label.is_some_and(|l| l.is_empty() || l.contains([',', '\n'])),
         "a label cannot be empty or contain commas"
     );
-    // The system drops this lock when the process ends, whatever the reason.
-    let lock = File::create(config.state.join(format!("{name}.lock")))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => bail!("a backup of {name} is already running"),
-        Err(TryLockError::Error(e)) => return Err(e.into()),
-    }
+    let _lock = lock(config, name)?;
     let space = space(config)?;
     let link = Link::new(config)?;
     link.begin(name).await?;
 
-    let socket = Socket::open(link.clone(), &config.state)?;
+    let (socket, mut stop) = (Socket::open(link.clone(), &config.state)?, Stop::listen()?);
     let mut command = command(config, app, &socket, name)?;
     command.args(["backup", "--json", "--host", &config.machine]).args(space.options());
     if space == Space::Tight {
-        eprintln!("respaldo: the disk is almost full, so this backup uses less temporary space and takes longer");
+        warn("respaldo: the disk is almost full, so this backup uses less temporary space and takes longer");
         command.args(["--read-concurrency", "1"]);
     }
     if let Some(label) = label {
@@ -79,13 +85,16 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
         }
         summary
     });
-    let status = wait(&mut child).await?;
+    let status = wait(&mut child, &mut stop).await?;
     let summary = reader.await?;
     let code = status.code();
     ensure!(matches!(code, Some(0 | INCOMPLETE)), "the backup of {name} failed ({status})");
     let summary = summary.context("restic did not say which backup it made")?;
     // Until the server confirms that the backup is there, it does not count.
-    link.finish(name, &summary.snapshot_id).await?;
+    tokio::select! {
+        confirmed = link.finish(name, &summary.snapshot_id) => confirmed?,
+        () = stop.requested() => bail!("stopped before the server confirmed the backup"),
+    }
 
     let warnings = code == Some(INCOMPLETE);
     if json {
@@ -99,9 +108,9 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
             "bytes_total": summary.total_bytes_processed,
             "seconds": summary.total_duration,
         });
-        println!("{result}");
+        say(result);
     } else {
-        println!(
+        say(format!(
             "{name}: {} in {:.0} s. {} new, {} changed, {} sent of {}. Backup {}",
             if warnings { "done, but some files could not be read," } else { "done" },
             summary.total_duration,
@@ -110,7 +119,7 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
             size(summary.data_added_packed),
             size(summary.total_bytes_processed),
             &summary.snapshot_id[..8.min(summary.snapshot_id.len())],
-        );
+        ));
     }
     Ok(if warnings { ExitCode::from(INCOMPLETE as u8) } else { ExitCode::SUCCESS })
 }
@@ -161,12 +170,13 @@ pub async fn restore(config: &Config, name: &str, backup: &str, target: &Path, o
     } else {
         private_dir(&target)?; // a backup can hold passwords
     }
-    let socket = Socket::open(Link::new(config)?, &config.state)?;
+    let link = Link::new(config)?;
+    let (socket, mut stop) = (Socket::open(link.clone(), &config.state)?, Stop::listen()?);
     let mut command = command(config, app, &socket, name)?;
     command.args(["restore", "--no-lock"]).args(space(config)?.options()).arg("--target").arg(&target);
     command.args(only.iter().map(|o| format!("--include={o}"))).arg("--").arg(backup);
-    ensure!(wait(&mut spawn(&mut command)?).await?.success(), "the restore did not finish");
-    println!("Restored into {}", target.display());
+    ensure!(wait(&mut spawn(&mut command)?, &mut stop).await?.success(), "the restore did not finish");
+    say(format!("Restored into {}", target.display()));
     Ok(ExitCode::SUCCESS)
 }
 
