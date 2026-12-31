@@ -1,22 +1,23 @@
 //! The backups the vault has confirmed, one file per app. What is not here does not count as a backup.
 
 use crate::{
-    Fail, Res, Vault, io,
+    Res, Vault, io,
     retention::{Policy, surplus},
+    settings::NO_APP,
+    space::Notice,
     store,
 };
 use anyhow::{Context, ensure};
 use axum::http::StatusCode;
-use respaldo_protocol::{Backup, Finish, Trashed, TrashedBy};
+use respaldo_protocol::{Backup, Clock, Finish, Trashed, TrashedBy};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::sync::Mutex;
 
-const NO_APP: Fail = (StatusCode::NOT_FOUND, "there is no such app");
 const VERSION: u32 = 1;
 const TRASH_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -36,6 +37,28 @@ pub struct Book {
     /// Snapshots on disk that belong to no backup, and their age in milliseconds: from a run that was cut
     /// short, or from a backup that has left the trash.
     loose: HashMap<String, u64>,
+    /// What the owner has decided about this app. Here and not in the settings of the vault, so that a cleaning
+    /// and a change never see one half of the other.
+    pub choice: Choice,
+    /// Machines that the owner asked for a backup now.
+    pub asked: BTreeSet<String>,
+    /// Closed to its machines. Its data goes after 7 days.
+    pub removed: bool,
+    /// Until this has passed, the trash is not emptied early, whatever the space. See [`Self::hold`].
+    hold_ms: u64,
+    /// How long ago the owner removed the app.
+    pub removed_ms: u64,
+}
+
+/// The policy and the limit may be empty, for those of the server.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    pub retention: Option<Policy>,
+    /// How much its backups may use.
+    pub limit_mb: Option<u64>,
+    /// When its machines back it up.
+    pub at: Vec<Clock>,
 }
 
 impl Default for Book {
@@ -47,6 +70,11 @@ impl Default for Book {
             last: BTreeMap::new(),
             suspects: BTreeMap::new(),
             loose: HashMap::new(),
+            choice: Choice::default(),
+            asked: BTreeSet::new(),
+            removed: false,
+            hold_ms: 0,
+            removed_ms: 0,
         }
     }
 }
@@ -64,16 +92,68 @@ impl Book {
         }
     }
 
+    /// The owner has let this machine in with a new key, so that it does not know its last backup is no alarm.
+    pub fn welcome(&mut self, machine: &str) {
+        self.last.remove(machine);
+        self.suspects.remove(machine);
+    }
+
     /// What the owner should know about copied keys, if anything.
-    pub fn notice(&self) -> Option<String> {
+    pub fn notice(&self) -> Option<Notice> {
         let suspects: Vec<String> = self.suspects.iter().map(|(m, n)| format!("{m} (backup {n})")).collect();
-        (!suspects.is_empty()).then(|| {
-            format!(
+        (!suspects.is_empty()).then(|| Notice {
+            kind: "copied-key",
+            text: format!(
                 "someone else may have the key of {}: the machine did not know the last backup made with it. If you \
                  did not reinstall or restore the machine, give it a new key",
                 suspects.join(", ")
-            )
+            ),
         })
+    }
+
+    /// `default` is the policy and the limit of the server.
+    pub fn choose(&mut self, choice: Choice, default: (Policy, Option<u64>)) {
+        let policy = |choice: &Choice| choice.retention.unwrap_or(default.0);
+        let limit = |choice: &Choice| choice.limit_mb.or(default.1).unwrap_or(u64::MAX);
+        if policy(&self.choice).keeps_more_than(&policy(&choice)) || limit(&choice) < limit(&self.choice) {
+            self.hold();
+        }
+        self.choice = choice;
+    }
+
+    /// Closes the app to its machines.
+    pub fn remove(&mut self) {
+        (self.removed, self.removed_ms) = (true, 0);
+    }
+
+    pub fn bring_back(&mut self) -> Res<()> {
+        if self.removed_ms >= TRASH_MS {
+            return Err((StatusCode::CONFLICT, "it was removed 7 days ago, and is being deleted now"));
+        }
+        self.removed = false;
+        Ok(())
+    }
+
+    /// After 7 days nothing of a removed app is needed. Returns true when that is so.
+    pub fn bury(&mut self, passed: Duration) -> bool {
+        self.removed_ms += passed.as_millis() as u64;
+        let over = self.removed && self.removed_ms >= TRASH_MS;
+        if over {
+            // With backups in it and without their data the vault would not start.
+            self.backups.clear();
+        }
+        over
+    }
+
+    /// Gives the owner the full 7 days to notice that less is kept. Without this, a low limit and a short
+    /// retention together would delete backups within the hour, and somebody who got into the panel could do that.
+    pub fn hold(&mut self) {
+        self.hold_ms = TRASH_MS;
+    }
+
+    /// The owner needs the space now, and is on the server itself.
+    pub fn release(&mut self) {
+        self.hold_ms = 0;
     }
 
     /// Moves to the trash what the policy no longer needs, and out of it what was there for 7 days. To
@@ -87,6 +167,8 @@ impl Book {
         make_room: bool,
     ) -> (Vec<u64>, Vec<u64>) {
         let passed = passed.as_millis() as u64;
+        self.hold_ms = self.hold_ms.saturating_sub(passed);
+        let make_room = make_room && self.hold_ms == 0;
         let surplus = surplus(&self.backups, policy);
         let (mut added, mut gone) = (vec![], vec![]);
         for backup in &mut self.backups {
@@ -166,6 +248,14 @@ pub struct Held {
     pub snapshots: Vec<String>,
 }
 
+/// For [`Registry::change`], when nothing can go wrong.
+pub fn sure(change: impl FnOnce(&mut Book)) -> impl FnOnce(&mut Book) -> Res<()> {
+    |book| {
+        change(book);
+        Ok(())
+    }
+}
+
 /// Every change goes through this lock, so that two of them never write the same file at once.
 pub struct Registry(Mutex<HashMap<String, Book>>);
 
@@ -194,35 +284,32 @@ impl Registry {
         Ok(Self(Mutex::new(books)))
     }
 
-    /// The backups of an app as JSON, oldest first.
-    pub async fn list(&self, app: &str) -> Res<String> {
-        let books = self.0.lock().await;
-        Ok(serde_json::to_string(&books.get(app).ok_or(NO_APP)?.backups).expect("plain data"))
+    /// Looks something up in the book of an app.
+    pub async fn read<T>(&self, app: &str, read: impl FnOnce(&Book) -> T) -> Res<T> {
+        self.0.lock().await.get(app).map(read).ok_or(NO_APP)
     }
 
     /// The backups that take up space.
-    pub async fn held(&self, app: &str) -> Vec<Held> {
+    pub async fn held(&self, app: &str) -> Res<Vec<Held>> {
         let held = |b: &Backup| Held {
             number: b.number,
             keep: b.keep,
             trashed: b.trashed.is_some(),
             snapshots: snapshots_of(b).collect(),
         };
-        self.0.lock().await[app].backups.iter().map(held).collect()
-    }
-
-    /// The number that the last run got.
-    pub async fn given(&self, app: &str) -> u64 {
-        self.0.lock().await[app].next - 1
-    }
-
-    pub async fn notice(&self, app: &str) -> Option<String> {
-        self.0.lock().await[app].notice()
+        self.read(app, |book| book.backups.iter().map(held).collect()).await
     }
 
     /// Writes the empty book of a new app. From then on a missing file means that something is wrong.
     pub async fn create(&self, data: &Path, app: &str) -> Res<()> {
-        self.0.lock().await[app].save(data, app).await.map_err(io)
+        self.0.lock().await.entry(app.into()).or_default().save(data, app).await.map_err(io)
+    }
+
+    /// Forgets an app whose backups are gone.
+    pub async fn remove(&self, data: &Path, app: &str) -> std::io::Result<()> {
+        let mut books = self.0.lock().await;
+        books.remove(app);
+        store::remove(&path(data, app)).await
     }
 
     /// Changes the book of an app, on disk first. If `change` fails, nothing changes.
@@ -313,6 +400,48 @@ mod tests {
     }
 
     #[test]
+    fn after_the_owner_keeps_less_nothing_goes_early_for_7_days() {
+        let default = (Policy::default(), Some(100));
+        let choice = |retention: &str, limit_mb| Choice {
+            retention: serde_json::from_str(retention).unwrap(),
+            limit_mb,
+            at: vec![],
+        };
+        let less = r#"{"daily":6,"weekly":9,"monthly":9}"#;
+        let more = r#"{"daily":7,"weekly":4,"monthly":7}"#;
+        for (retention, limit_mb, held) in [
+            ("null", None, false),
+            ("null", Some(99), true),
+            ("null", Some(101), false),
+            (less, None, true),
+            (more, None, false),
+        ] {
+            let mut book = book(9);
+            book.choose(choice(retention, limit_mb), default);
+            assert_eq!(book.hold_ms > 0, held, "{retention} {limit_mb:?}");
+        }
+        let (mut book, on_disk) = (book(9), || (1..=9).map(id).collect());
+        book.choose(choice("null", Some(1)), default);
+        for _ in 0..7 * 24 - 1 {
+            assert_eq!(book.clean(Policy::default(), HOUR, on_disk(), true).1, Vec::<u64>::new());
+        }
+        assert_eq!(book.clean(Policy::default(), HOUR, on_disk(), true).1, [1, 2]);
+    }
+
+    #[test]
+    fn a_removed_app_is_deleted_after_7_days_unless_it_comes_back() {
+        let mut book = book(1);
+        book.remove();
+        assert!(!book.bury(6 * 24 * HOUR));
+        book.bring_back().unwrap();
+        assert!(!book.bury(24 * HOUR) && book.backups.len() == 1);
+        book.remove();
+        assert!(!book.bury(7 * 24 * HOUR - HOUR) && book.backups.len() == 1, "the 7 days start again");
+        assert!(book.bury(HOUR) && book.backups.is_empty());
+        assert!(book.bring_back().is_err() && book.removed, "nothing is left to bring back");
+    }
+
+    #[test]
     fn a_machine_that_does_not_know_its_last_backup_is_suspect() {
         let mut book = book(3);
         book.check_last("m1", &[3]);
@@ -322,7 +451,7 @@ mod tests {
         book.backups.clear(); // deleted
         book.check_last("m1", &[2]);
         book.check_last("m2", &[]);
-        assert!(book.notice().unwrap().contains("the key of m1 (backup 3)"));
+        assert!(book.notice().unwrap().text.contains("the key of m1 (backup 3)"));
     }
 
     #[test]

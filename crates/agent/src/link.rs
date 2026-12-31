@@ -12,14 +12,14 @@ use axum::{
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
 use respaldo_protocol::{
-    Backup, Begin, Finish, H_BODY, H_MACHINE, H_NONCE, H_SIGNATURE, H_TIME, MAX_BODY, Signed, finish_path, now_ms,
-    sha256_hex, warn,
+    Access, Answer, Backup, Begin, Clock, Finish, Greeting, H_BODY, H_MACHINE, H_NONCE, H_SERVER, H_SIGNATURE, H_TIME,
+    Hello, MAX_BODY, Plan, Signed, finish_path, now_ms, public, sha256_hex, warn,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Once,
+        Arc, Mutex, Once,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -38,16 +38,20 @@ const AT_ONCE: u64 = 5;
 
 pub struct Link {
     server: String,
+    /// Not known while the machine is being linked.
+    server_key: Option<String>,
     machine: String,
     key: SigningKey,
     http: reqwest::Client,
     /// Set after the first request that ran out of patience, so that the others do not wait as long.
     gave_up: AtomicBool,
+    /// Why the last attempt failed.
+    problem: Mutex<Option<String>>,
     /// Only the first problem is worth telling. The others follow from it.
     told: Once,
 }
 
-type Answer = (StatusCode, HeaderMap, Bytes);
+type Reply = (StatusCode, HeaderMap, Bytes);
 
 #[derive(Deserialize)]
 pub struct Confirmed {
@@ -67,18 +71,29 @@ fn readable(text: &[u8]) -> String {
 
 impl Link {
     pub fn new(config: &Config) -> Result<Arc<Self>> {
+        Self::to(config.server.clone(), Some(config.server_key.clone()), config.machine.clone(), config.key.clone())
+    }
+
+    /// For a machine that has no name yet.
+    pub fn guest(server: String, key: SigningKey) -> Result<Arc<Self>> {
+        Self::to(server, None, public(&key), key)
+    }
+
+    fn to(server: String, server_key: Option<String>, machine: String, key: SigningKey) -> Result<Arc<Self>> {
         let mut http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none());
-        if config.server.starts_with("http://") {
+        if server.starts_with("http://") {
             http = http.no_proxy(); // the server is this machine
         }
         Ok(Arc::new(Self {
-            server: config.server.clone(),
-            machine: config.machine.clone(),
-            key: config.key.clone(),
+            server,
+            server_key,
+            machine,
+            key,
             http: http.build()?,
             gave_up: AtomicBool::new(false),
+            problem: Mutex::new(None),
             told: Once::new(),
         }))
     }
@@ -90,7 +105,8 @@ impl Link {
         headers: &HeaderMap,
         body: &Bytes,
         body_hash: &str,
-    ) -> Result<Answer> {
+        must_sign: bool,
+    ) -> Result<Reply> {
         let mut random = [0; 16];
         OsRng.fill_bytes(&mut random);
         let (nonce, time_ms) = (hex::encode(random), now_ms());
@@ -116,15 +132,31 @@ impl Link {
             ensure!(content.len() + chunk.len() <= MAX_BODY, "the answer is too large");
             content.extend_from_slice(&chunk);
         }
+        if let Some(server) = self.server_key.as_ref().filter(|_| must_sign && status.is_success()) {
+            let signature = headers.get(H_SERVER).and_then(|value| value.to_str().ok()).unwrap_or_default();
+            let body_hash = &sha256_hex(&content);
+            ensure!(
+                Answer { nonce: &nonce, body_hash }.verify(server, signature),
+                "the answer does not come from the server that this machine is linked to"
+            );
+        }
         Ok((status, headers, content.into()))
     }
 
-    /// Tries until the server gives a real answer. A dropped connection or a restart is not one.
-    async fn send(&self, method: Method, target: &str, headers: &HeaderMap, body: Bytes) -> Result<Answer> {
+    /// Tries until the server gives a real answer. A dropped connection or a restart is not one, and neither is a
+    /// good answer without its signature if there `must` be one.
+    async fn send(
+        &self,
+        method: Method,
+        target: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+        must_sign: bool,
+    ) -> Result<Reply> {
         let (start, mut wait, body_hash) = (Instant::now(), Duration::from_millis(200), sha256_hex(&body));
         loop {
             // Every attempt is signed again, because the vault accepts a signature only once.
-            let problem = match self.once(&method, target, headers, &body, &body_hash).await {
+            let problem = match self.once(&method, target, headers, &body, &body_hash, must_sign).await {
                 Ok(answer) if answer.0 == StatusCode::INSUFFICIENT_STORAGE => return Ok(answer),
                 Ok(answer) if !answer.0.is_server_error() && answer.0 != StatusCode::TOO_EARLY => return Ok(answer),
                 Ok((status, _, text)) => format!("the server answered {status}: {}", readable(&text)),
@@ -134,21 +166,52 @@ impl Link {
                 self.gave_up.store(true, Ordering::Relaxed);
                 bail!("gave up after {} minutes: {problem}", PATIENCE.as_secs() / 60);
             }
+            *self.problem.lock().expect("problem") = Some(problem);
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(15));
         }
     }
 
     async fn ask(&self, method: Method, target: &str, body: String) -> Result<(StatusCode, Bytes)> {
-        let (status, _, body) = self.send(method, target, &HeaderMap::new(), body.into()).await?;
+        let (status, _, body) = self.send(method, target, &HeaderMap::new(), body.into(), true).await?;
         if !status.is_success() {
             bail!("the server refused: {}", readable(&body));
         }
         Ok((status, body))
     }
 
-    pub async fn create(&self, app: &str) -> Result<()> {
-        self.ask(Method::POST, &format!("/{app}/"), String::new()).await.map(drop)
+    /// Returns false when the app is already there.
+    pub async fn create(&self, app: &str) -> Result<bool> {
+        let created = self.ask(Method::POST, &format!("/{app}/"), String::new()).await;
+        match created {
+            Ok(_) => Ok(true),
+            Err(e) => self.backups(app).await.map(|_| false).map_err(|_| e),
+        }
+    }
+
+    pub async fn access(&self, app: &str) -> Result<Access> {
+        let (_, answer) = self.ask(Method::GET, &format!("/{app}/access"), String::new()).await?;
+        serde_json::from_slice(&answer).context("the server sent a damaged password")
+    }
+
+    pub async fn hello(&self, hello: &Hello) -> Result<Greeting> {
+        let (_, answer) = self.ask(Method::POST, "/-/link", serde_json::to_string(hello)?).await?;
+        serde_json::from_slice(&answer)
+            .context("the server did not understand. Is this the address of a Respaldo server?")
+    }
+
+    pub async fn hello_soon(&self, hello: &Hello) -> Result<Greeting> {
+        self.soon(self.hello(hello)).await
+    }
+
+    /// Tells the panel how this machine is, and hears what the owner has decided there.
+    pub async fn report(&self, report: &impl Serialize) -> Result<Plan> {
+        let (_, answer) = self.soon(self.ask(Method::POST, "/-/report", serde_json::to_string(report)?)).await?;
+        serde_json::from_slice(&answer).context("the server sent a damaged plan")
+    }
+
+    pub async fn schedule(&self, app: &str, at: &[Clock]) -> Result<()> {
+        self.ask(Method::POST, &format!("/{app}/schedule"), serde_json::to_string(at)?).await.map(drop)
     }
 
     /// Opens a run and returns the number that its backup gets. The server may first have to clean up after
@@ -186,8 +249,15 @@ impl Link {
 
     /// The same, for commands that should not wait 20 minutes for a server that is down.
     pub async fn backups_soon(&self, app: &str) -> Result<Vec<Backup>> {
-        let answer = timeout(Duration::from_secs(20), self.backups(app)).await;
-        answer.unwrap_or_else(|_| bail!("the server does not answer"))
+        self.soon(self.backups(app)).await
+    }
+
+    /// Waits 20 seconds instead of 20 minutes.
+    async fn soon<T>(&self, answer: impl Future<Output = Result<T>>) -> Result<T> {
+        timeout(Duration::from_secs(20), answer).await.unwrap_or_else(|_| {
+            let problem = self.problem.lock().expect("problem");
+            bail!("the server does not answer{}", problem.as_ref().map(|why| format!(": {why}")).unwrap_or_default())
+        })
     }
 }
 
@@ -221,7 +291,11 @@ async fn forward(State(link): State<Arc<Link>>, request: Request) -> Response {
     let Ok(body) = to_bytes(body, MAX_BODY).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    match link.send(parts.method, &parts.uri.to_string(), &parts.headers, body).await {
+    // Restic checks by itself that a piece of data is the right one, but not that what it sent has arrived, and
+    // not that a list is true. It would skip data that an old list still has.
+    let is_piece = |path: &str| path.trim_matches('/').split('/').count() > 2 || path.ends_with("/config");
+    let must_sign = parts.method == Method::POST || parts.method == Method::GET && !is_piece(parts.uri.path());
+    match link.send(parts.method, &parts.uri.to_string(), &parts.headers, body, must_sign).await {
         // Restic would go on trying for 15 minutes, unless it gets a code that it takes as final.
         Ok((status @ (StatusCode::CONFLICT | StatusCode::INSUFFICIENT_STORAGE), _, text)) => {
             link.told.call_once(|| warn(format!("respaldo: the server refused: {}", readable(&text))));
@@ -251,10 +325,12 @@ mod tests {
     async fn it_keeps_trying_for_20_minutes_and_then_gives_up() {
         let link = Link {
             server: "http://127.0.0.1:1".into(), // nothing listens there
+            server_key: None,
             machine: "m1".into(),
             key: SigningKey::from_bytes(&[7; 32]),
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             gave_up: AtomicBool::new(false),
+            problem: Mutex::new(None),
             told: Once::new(),
         };
         let start = Instant::now();

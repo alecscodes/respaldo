@@ -28,6 +28,8 @@ pub const H_TIME: &str = "x-respaldo-time";
 pub const H_NONCE: &str = "x-respaldo-nonce";
 pub const H_BODY: &str = "x-respaldo-body";
 pub const H_SIGNATURE: &str = "x-respaldo-signature";
+/// The signature of the server, on its answers.
+pub const H_SERVER: &str = "x-respaldo-server";
 
 /// Everything the signature covers.
 pub struct Signed<'a> {
@@ -44,26 +46,70 @@ pub struct Signed<'a> {
 impl Signed<'_> {
     fn message(&self) -> Vec<u8> {
         let time = self.time_ms.to_string();
-        let mut out = b"respaldo-req-v1".to_vec();
-        // Lengths are included so that two different requests can never produce the same message.
-        for part in [self.method, self.target, self.machine, &time, self.nonce, self.body_hash] {
-            out.extend((part.len() as u32).to_be_bytes());
-            out.extend(part.as_bytes());
-        }
-        out
+        message(b"respaldo-req-v1", &[self.method, self.target, self.machine, &time, self.nonce, self.body_hash])
     }
 
     pub fn sign(&self, key: &SigningKey) -> String {
-        hex::encode(key.sign(&self.message()).to_bytes())
+        sign(key, &self.message())
     }
 
-    /// Checks a hex signature against a hex public key. Malformed input is just a bad signature.
     pub fn verify(&self, public: &str, signature: &str) -> bool {
-        let Some(key) = array::<32>(public).and_then(|k| VerifyingKey::from_bytes(&k).ok()) else {
-            return false;
-        };
-        array::<64>(signature).is_some_and(|s| key.verify_strict(&self.message(), &Signature::from_bytes(&s)).is_ok())
+        verify(public, &self.message(), signature)
     }
+}
+
+/// A good answer of the server. A false server that confirms backups would lose them all.
+pub struct Answer<'a> {
+    /// Of the request, which nobody else ever sends.
+    pub nonce: &'a str,
+    pub body_hash: &'a str,
+}
+
+impl Answer<'_> {
+    fn message(&self) -> Vec<u8> {
+        message(b"respaldo-ans-v1", &[self.nonce, self.body_hash])
+    }
+
+    pub fn sign(&self, key: &SigningKey) -> String {
+        sign(key, &self.message())
+    }
+
+    pub fn verify(&self, public: &str, signature: &str) -> bool {
+        verify(public, &self.message(), signature)
+    }
+}
+
+/// Lengths are included so that two different requests can never produce the same message.
+fn message(kind: &[u8], parts: &[&str]) -> Vec<u8> {
+    let mut out = kind.to_vec();
+    for part in parts {
+        out.extend((part.len() as u32).to_be_bytes());
+        out.extend(part.as_bytes());
+    }
+    out
+}
+
+fn sign(key: &SigningKey, message: &[u8]) -> String {
+    hex::encode(key.sign(message).to_bytes())
+}
+
+/// Checks a hex signature against a hex public key. Malformed input is just a bad signature.
+fn verify(public: &str, message: &[u8], signature: &str) -> bool {
+    let Some(key) = array::<32>(public).and_then(|k| VerifyingKey::from_bytes(&k).ok()) else {
+        return false;
+    };
+    array::<64>(signature).is_some_and(|s| key.verify_strict(message, &Signature::from_bytes(&s)).is_ok())
+}
+
+/// The public half of a key, in hex.
+pub fn public(key: &SigningKey) -> String {
+    hex::encode(key.verifying_key().to_bytes())
+}
+
+/// For people, to compare a key on two screens.
+pub fn fingerprint(public: &str) -> String {
+    let hash = sha256_hex(public.as_bytes());
+    [&hash[..4], &hash[4..8], &hash[8..12], &hash[12..16]].join("-")
 }
 
 /// What a machine sends when it wants to back up.
@@ -74,9 +120,9 @@ pub struct Begin {
     pub last: Vec<u64>,
 }
 
-/// What a machine sends when a backup is complete: every part of it at once, so that it counts as a whole or not at all.
+/// What a machine sends when a backup is complete: every part of it at once, so that it counts as a whole or not at
+/// all. Fields that a later version adds are ignored, because one such backup must not hide all the others.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Finish {
     /// Given by the vault at the beginning, so that the machine signs it too.
     pub number: u64,
@@ -94,6 +140,95 @@ impl Finish {
         let parts =
             !finish.parts.is_empty() && finish.parts.iter().all(|(name, id)| valid_name(name) && valid_hash(id));
         (parts && finish.label.as_deref().is_none_or(valid_label)).then_some(finish)
+    }
+}
+
+/// A machine that wants to belong to an account. It signs with its own key and has no name yet, so it uses its
+/// public key as its name.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hello {
+    /// What the machine calls itself, for its owner to recognise it.
+    pub name: String,
+    pub system: String,
+    /// Made in the panel, for machines that set themselves up.
+    pub token: Option<String>,
+}
+
+impl Hello {
+    /// It is shown to the owner before anybody has checked who sent it.
+    pub fn parse(body: &str) -> Option<Self> {
+        let hello: Self = serde_json::from_str(body).ok()?;
+        (valid_label(&hello.name) && valid_label(&hello.system)).then_some(hello)
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Greeting {
+    /// The owner has to type this in the panel. Until then the machine asks again.
+    Code(String),
+    Linked(Linked),
+}
+
+/// Who the machine is from now on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Linked {
+    /// With its account, such as `alex.web-1`.
+    pub machine: String,
+    /// The public key of the server. The machine never listens to another one.
+    pub server: String,
+}
+
+/// What a machine needs to work with the backups of an app.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Access {
+    /// Opens the restic repository.
+    pub password: String,
+    /// The public keys of all machines that ever used the app. A machine that comes back after a reinstall has a
+    /// new key, and this is how it can check the backups that it made with the old one.
+    pub trust: BTreeMap<String, Vec<String>>,
+}
+
+/// What the owner has decided in the panel about the apps of a machine.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Plan {
+    /// After the id of the app.
+    pub apps: BTreeMap<String, Schedule>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Schedule {
+    pub at: Vec<Clock>,
+    /// The owner asked for a backup now.
+    #[serde(default)]
+    pub now: bool,
+}
+
+/// A time of the day, such as "03:00", in the time zone of the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Clock {
+    pub hour: i32,
+    pub minute: i32,
+}
+
+impl TryFrom<String> for Clock {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let number = |part: &str, below: i32| {
+            part.parse().ok().filter(|n| part.len() == 2 && part.as_bytes()[0] != b'+' && (0..below).contains(n))
+        };
+        text.split_once(':')
+            .and_then(|(hour, minute)| Some(Self { hour: number(hour, 24)?, minute: number(minute, 60)? }))
+            .ok_or_else(|| format!("{text:?} is not a time of the day, such as \"03:00\""))
+    }
+}
+
+impl From<Clock> for String {
+    fn from(Clock { hour, minute }: Clock) -> Self {
+        format!("{hour:02}:{minute:02}")
     }
 }
 
@@ -220,6 +355,16 @@ pub fn valid_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// A machine or an app on the server: `alex.site` belongs to the account `alex`.
+pub fn valid_id(id: &str) -> bool {
+    id.split_once('.').map_or_else(|| valid_name(id), |(account, name)| valid_name(account) && valid_name(name))
+}
+
+/// The account that a machine or an app belongs to, if any.
+pub fn account(id: &str) -> Option<&str> {
+    id.split_once('.').map(|(account, _)| account)
+}
+
 /// SHA-256 in lowercase hex.
 pub fn valid_hash(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -241,7 +386,7 @@ mod tests {
     #[test]
     fn every_field_is_covered_by_the_signature() {
         let key = SigningKey::from_bytes(&[7; 32]);
-        let public = hex::encode(key.verifying_key().to_bytes());
+        let public = public(&key);
         let signature = request().sign(&key);
         assert!(request().verify(&public, &signature));
         for changed in [
@@ -266,7 +411,7 @@ mod tests {
     #[test]
     fn malformed_keys_and_signatures_are_refused() {
         let key = SigningKey::from_bytes(&[7; 32]);
-        let public = hex::encode(key.verifying_key().to_bytes());
+        let public = public(&key);
         for (public, signature) in [("", ""), (public.as_str(), "zz"), ("00", &request().sign(&key)), (&public, "é")] {
             assert!(!request().verify(public, signature));
         }
@@ -283,9 +428,33 @@ mod tests {
     }
 
     #[test]
+    fn an_id_has_at_most_one_account() {
+        assert!(valid_id("site") && valid_id("alex.site"));
+        for bad in ["", ".", ".site", "alex.", "alex..site", "a.b.c", "alex./etc", "Alex.site"] {
+            assert!(!valid_id(bad), "{bad}");
+        }
+        assert_eq!((account("alex.site"), account("site")), (Some("alex"), None));
+    }
+
+    #[test]
+    fn an_answer_belongs_to_one_request() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let signature = Answer { nonce: "n", body_hash: "b" }.sign(&key);
+        assert!(Answer { nonce: "n", body_hash: "b" }.verify(&public(&key), &signature));
+        assert!(!Answer { nonce: "o", body_hash: "b" }.verify(&public(&key), &signature));
+        assert!(!Answer { nonce: "n", body_hash: "c" }.verify(&public(&key), &signature));
+        assert!(!Answer { nonce: "nb", body_hash: "" }.verify(&public(&key), &signature));
+    }
+
+    #[test]
+    fn a_fingerprint_is_short() {
+        assert_eq!(fingerprint(""), "e3b0-c442-98fc-1c14");
+    }
+
+    #[test]
     fn a_backup_belongs_to_its_machine_app_and_time() {
         let key = SigningKey::from_bytes(&[7; 32]);
-        let public = hex::encode(key.verifying_key().to_bytes());
+        let public = public(&key);
         let (body, nonce) = ("{}".to_string(), "n".to_string());
         let body_hash = &sha256_hex(b"{}");
         let signature = Signed { target: "/site/run/finish", body_hash, ..request() }.sign(&key);
@@ -308,6 +477,7 @@ mod tests {
         };
         let good = parse(&format!(r#""files":"{id}""#), r#","label":"before deploy""#).unwrap();
         assert_eq!((good.parts["files"].as_str(), good.label.as_deref()), (id.as_str(), Some("before deploy")));
+        assert!(parse(&format!(r#""files":"{id}""#), r#","added":"later""#).is_some());
         for (parts, rest) in [
             ("", ""),
             (r#""files":"abc""#, ""),
@@ -315,7 +485,6 @@ mod tests {
             (&format!(r#""files":"{id}""#), r#","label":"""#),
             (&format!(r#""files":"{id}""#), r#","label":"a,b""#),
             (&format!(r#""files":"{id}""#), r#","label":"\u001b[2J""#),
-            (&format!(r#""files":"{id}""#), r#","keep":true"#),
         ] {
             assert_eq!(parse(parts, rest), None, "{parts} {rest}");
         }

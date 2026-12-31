@@ -5,6 +5,7 @@ mod config;
 mod database;
 mod doctor;
 mod ignore;
+mod join;
 mod link;
 mod restic;
 mod schedule;
@@ -12,7 +13,7 @@ mod terms;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use respaldo_protocol::warn;
+use respaldo_protocol::{Clock, warn};
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
@@ -41,9 +42,18 @@ enum Command {
         #[arg(long)]
         accept: bool,
     },
-    /// Create the key of this machine and print its public half
-    Keygen,
-    /// Prepare an app on the server, once, before its first backup
+    /// Give this machine to your account on a server. Shows a code that you type in the panel
+    Link {
+        /// Address of the server, such as https://backup.example.com
+        server: String,
+        /// A token from the panel, for machines that set themselves up
+        #[arg(long, env = "RESPALDO_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Also if this machine is already linked. It gets a new key
+        #[arg(long)]
+        again: bool,
+    },
+    /// Add an app to the server, once, before its first backup
     Init { app: String },
     /// Back up now. Fails if the backup fails, so `respaldo now site && ./deploy.sh` is safe
     Now {
@@ -51,6 +61,12 @@ enum Command {
         /// A name for this backup, such as "before deploy"
         #[arg(long)]
         label: Option<String>,
+    },
+    /// Say when an app is backed up by itself, such as `respaldo schedule site 03:00 15:00`. Without times: never
+    Schedule {
+        app: String,
+        #[arg(value_parser = |text: &str| Clock::try_from(text.to_string()))]
+        at: Vec<Clock>,
     },
     /// Show the last and the next backup of every app. Fails if one of them needs attention
     Status,
@@ -100,7 +116,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: Args) -> Result<ExitCode> {
-    let path = config::path(args.config)?;
+    let path = config::find(args.config)?;
     if let Command::Terms { accept } = args.command {
         return terms::show(&path, accept);
     }
@@ -108,18 +124,18 @@ async fn run(args: Args) -> Result<ExitCode> {
         return database::dump_sqlite(path, std::io::stdout().lock()).map(|()| ExitCode::SUCCESS);
     }
     terms::require(&path)?;
-    if let Command::Keygen = args.command {
-        println!("{}", config::keygen(&path)?);
-        return Ok(ExitCode::SUCCESS);
+    if let Command::Link { server, token, again } = args.command {
+        return join::link(&path, &server, token, again).await;
     }
     let config = config::load(&path)?;
     match args.command {
-        Command::Terms { .. } | Command::Keygen | Command::DumpSqlite { .. } => unreachable!("handled above"),
+        Command::Terms { .. } | Command::Link { .. } | Command::DumpSqlite { .. } => unreachable!("handled above"),
         Command::Init { app } => backup::init(&config, &app).await,
         Command::Now { app, label } => backup::now(&config, &app, label.as_deref(), args.json).await,
         Command::Status => backup::status(&config, args.json).await,
-        Command::Tick => schedule::tick(&config, &path).await,
-        Command::Doctor => doctor::run(&config, &path).await,
+        Command::Schedule { app, at } => backup::schedule(&config, &app, &at).await,
+        Command::Tick => schedule::tick(config).await,
+        Command::Doctor => doctor::run(&config).await,
         Command::List { app } => backup::list(&config, &app, args.json).await,
         Command::Keep { app, backup } => backup::keep(&config, &app, backup).await,
         Command::Restore { app, backup, target, only, unverified } => {

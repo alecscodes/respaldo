@@ -9,7 +9,28 @@
 5. The vault checks each piece against its hash, writes it to disk, and only then gives it its name.
 6. The agent asks the vault to **finish** and names every part of the backup. The vault confirms that all of them are there and are new, writes the backup in the registry, and removes the marker. Only now does the agent report success.
 
+## A new machine
+
+1. `respaldo link https://backup.example.com` makes a key that never leaves the machine and says hello with it. The vault answers with a code of 8 letters and digits.
+2. The owner signs in to the panel and types the code. The panel shows the name of the machine, its address and the fingerprint of its key, which is also on the screen of the machine. A code works once and for 10 minutes, at most 200 machines can wait at the same time, and 5 from one address.
+3. The machine, which has asked every 3 seconds, hears its new name and the public key of the server. Everything is in `link.toml`, next to `config.toml`.
+4. `respaldo init site` adds an app. The vault makes its password and gives it to the machine, with the public keys of all the machines that ever backed up that app.
+
+For machines that set themselves up, the panel makes a token instead: `respaldo link https://backup.example.com --token ...`. It works once and for one hour.
+
 ## Decisions
+
+**Names belong to an account.** On the server a machine is `alex.web-1` and an app is `alex.site`, and the vault never needs to know more about accounts. A machine can only add apps to its own account. On the machine the app is just `site`. An id is part of what a machine signs, so it can never change.
+
+**The vault owns its settings.** `vault.json` holds the machines, the apps and the limits of the accounts, and the passwords of the apps are beside it. The vault makes and changes these files itself, on disk first, while backups go on. Change `vault.json` by hand only while the vault is stopped, because it writes the whole file again with its next change. What the owner decides about one app, such as its retention, is in the registry of that app, so that a cleaning never sees one half of a change. If one of these files is missing while there are backups, the vault does not start.
+
+**Two sockets, no passwords.** The owner of the server has `<data>/admin/socket`. The panel gets one of its own (`--panel`), which can do everything except delete at once. Whoever controls the panel can still let in a machine of their own and so read the backups. They cannot destroy them before the 7 days are over.
+
+**Keeping less takes 7 days.** When a limit or a retention goes down, the trash of that app is not emptied early for 7 days, even if the space runs out. Otherwise somebody who got into the panel could set a low limit and a short retention, and the vault itself would delete the backups within the hour. If the owner is on the server and needs the space now, `POST /<app>/release` ends the wait. An app that is removed is closed to its machines at once, and deleted after the same 7 days.
+
+**The server signs what it answers.** Without this, anybody between the machine and the server could say that a backup has arrived and throw it away. The answer is signed together with the one-time number of the request, so an old answer does not count. Restic checks by itself what it reads, so pieces that are read are not signed. Lists are, because with an old one restic would think that data which was deleted is still there, and not send it.
+
+**Paths stay on the machine.** The panel decides when an app is backed up. What is in the backup can only be changed on the machine, so that somebody who gets into the panel cannot ask for `~/.ssh`. The machine tells the panel what it backs up every time cron starts it, and hears the schedule in the same answer. If the server does not answer, the last schedule goes on. Times in `config.toml` win over those of the panel.
 
 **restic is the engine.** The format is mature and documented, and people can recover their data without Respaldo. We ship the official program and check its hash.
 
@@ -23,35 +44,36 @@
 
 **Databases are parts of the same backup.** Restic runs the dump program itself and reads its output, so nothing is written to the disk of the machine. If the program fails, even with its last line, there is no snapshot, and then no backup at all. Databases go first, so that every file they mention is already there when the files are read. SQLite has no dump program that could be expected on every machine, so the agent contains SQLite and reads the database page by page in one read transaction. The copy is a normal database file, and a small change in the database is a small change in the backup.
 
-**Cron starts, the agent decides.** Cron runs `respaldo tick` every 5 minutes, and the agent looks at the times in its configuration. This way it can make up for a backup that was missed while the machine was off, try again after a failure, and never start twice, which cron alone cannot do. Each app starts up to 10 minutes after its time, always the same number, so that many machines do not start in the same second.
+**Cron starts, the agent decides.** Cron runs `respaldo tick` every 5 minutes, and the agent looks at the times that the owner chose. This way it can make up for a backup that was missed while the machine was off, try again after a failure, and never start twice, which cron alone cannot do. Each app starts up to 10 minutes after its time, always the same number, so that many machines do not start in the same second.
 
 **The registry decides what is a backup.** `state/<app>.json` lists the confirmed backups, and `list` and `restore` read only from it. A snapshot whose run was cut short is in the repository, but it is not a backup. A backup is added with all its parts at once or not at all, and a machine that did not hear the answer can ask again, also after a restart of the vault. The registry keeps the request of the machine as it was signed.
 
-**A restore does not trust the server.** Each backup carries the request that completed it, signed by its machine. `restore` checks that signature before it writes anything. The name of a restic snapshot is the hash of its content, and it names the hashes of everything below it, which restic checks while it reads. So the signature covers every file, and nobody can change a backup, move it to another app or offer an old one as new. The number of the backup is signed too, because the vault gives it at the beginning. The public key comes from the configuration of the machine and never from the server. The server can still hide backups: `list` then shows fewer of them.
+**A restore does not trust the server.** Each backup carries the request that completed it, signed by its machine. `restore` checks that signature before it writes anything. The name of a restic snapshot is the hash of its content, and it names the hashes of everything below it, which restic checks while it reads. So the signature covers every file, and nobody can change a backup, move it to another app or offer an old one as new. The number of the backup is signed too, because the vault gives it at the beginning. The public keys were written down when the machine got the app, so a server that somebody breaks into later cannot give another one. The server can still hide backups: `list` then shows fewer of them.
 
-**Old backups are thinned out by the vault alone.** By default the last backup of each of the last 7 days, 4 weeks and 6 months that have one stays (`retention` in the configuration, for all apps or for one). Days, weeks and months are in UTC. The last 3 backups without warnings, the newest one and those marked Keep always stay. Each machine that uses an app has its own history. The rule compares backups with each other and never with the current time, so a wrong clock or a machine that was off for a year cannot make good backups look old.
+**Old backups are thinned out by the vault alone.** By default the last backup of each of the last 7 days, 4 weeks and 6 months that have one stays (`retention` in `vault.json` for all apps, or for one app from the panel). Days, weeks and months are in UTC. The last 3 backups without warnings, the newest one and those marked Keep always stay. Each machine that uses an app has its own history. The rule compares backups with each other and never with the current time, so a wrong clock or a machine that was off for a year cannot make good backups look old.
 
 **Nothing is deleted at once.** A backup that is no longer needed goes to the trash and can still be restored for 7 days. The days are counted while the vault runs, not by the date. If the policy changes, or the owner deletes others, what is needed again comes out of the trash. Then the vault forgets its snapshots and removes the data that no other backup needs. A snapshot that belongs to no backup waits the same 7 days, because the next backup can use its data. Deleting waits until no machine has an open run or has read anything for 15 minutes, and machines wait while it goes on. It is written down first, so after a sudden stop it starts again. If a machine has sent something that restic cannot read, the snapshots that belong to no backup go at once, and the index is made again from the data.
 
-**When space runs out, the owner decides.** The vault cleans up after every backup and every hour. An app can have a limit (`limit_mb` in the configuration, for all apps or for one), and the vault keeps a part of the disk for itself (`reserve_mb`, by default 5% of it and at most 5 GB), because deleting needs some space too.
+**When space runs out, the owner decides.** The vault cleans up after every backup and every hour. An app can have a limit (`limit_mb` in `vault.json` for all apps, or for one app from the panel), and the vault keeps a part of the disk for itself (`reserve_mb`, by default 5% of it and at most 5 GB), because deleting needs some space too.
 
 | State | What happens |
 |---|---|
 | 80% or 90% of the limit or of the disk | A warning in the log of the vault, and in the output of every backup |
 | Over the limit, or in the reserve | What retention put in the trash is deleted at once, and what a backup that was cut short has sent, once its machine is silent for 15 minutes. What the owner put there still waits its 7 days |
 | Still over the limit | An alarm every hour and in every backup, until the owner raises the limit or deletes something. **New backups go on**, because a missing backup is worse than a limit that was passed |
+| The apps of an account are over its limit | Its new backups are refused, so that one account cannot stop the others |
 | Still in the reserve | The same alarm, and new backups are refused at once |
 
 The vault never deletes by itself what retention or Keep protects. It shows what deleting each backup would free, the most first. Backups share data, so that is less than what is in them:
 
 ```bash
-curl --unix-socket <data>/admin/socket http://vault/site/space
+curl --unix-socket <data>/admin/socket http://vault/alex.site/space
 ```
 
-**Machines may protect, only the owner may delete.** A machine can mark a backup Keep. Removing Keep and using the trash is for the owner of the server, through a private socket until there is a panel:
+**Machines may protect, only the owner may delete.** A machine can mark a backup Keep. Removing Keep and using the trash is for the owner of the server, in the panel or through a private socket:
 
 ```bash
-curl -X POST --unix-socket <data>/admin/socket http://vault/site/12/trash
+curl -X POST --unix-socket <data>/admin/socket http://vault/alex.site/12/trash
 ```
 
 The actions are `keep`, `unkeep`, `trash`, `untrash` and `delete`, which empties the trash of that one backup now instead of after 7 days. What comes back from the trash is marked Keep, because the policy would move it there again.
@@ -59,7 +81,7 @@ The actions are `keep`, `unkeep`, `trash`, `untrash` and `delete`, which empties
 **A copied key gives an alarm, not a refusal.** At the beginning a machine says which backup was its last. If the vault knows a later one, someone else used the key, or the machine was reinstalled. The backup goes on, because otherwise a thief could stop the backups of the owner. The alarm is in the log of the vault every hour and in the output of every backup, until the owner answers it:
 
 ```bash
-curl -X POST --unix-socket <data>/admin/socket http://vault/site/trust/web-1
+curl -X POST --unix-socket <data>/admin/socket http://vault/alex.site/trust/alex.web-1
 ```
 
 **A damaged or missing registry stops the vault.** Starting with an empty one would look as if there were no backups. The same goes for an app whose folder is not there. If the whole disk is not mounted, the vault starts, and answers that the app is not set up, never that there are no backups. When the disk is mounted later, the vault notices and stops, so that its supervisor starts it again with the right data.

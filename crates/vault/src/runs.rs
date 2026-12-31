@@ -5,7 +5,7 @@
 //! is not in the index yet. The vault then runs `restic unlock` and `restic repair index`, so that
 //! nothing is sent twice.
 
-use crate::{Fail, Res, Vault, auth::Caller, deny, io, registry::Book, space, store};
+use crate::{BAD_REQUEST, Fail, Res, Vault, auth::Caller, deny, io, registry::Book, space, store};
 use anyhow::Context;
 use axum::{
     body::{Body, to_bytes},
@@ -28,6 +28,7 @@ const LEASE: Duration = Duration::from_secs(15 * 60);
 const ABANDONED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// A restore that was going on when the vault stopped tries again at least every 15 seconds.
 pub const AFTER_START: Duration = Duration::from_secs(20);
+const DELETING: Fail = (StatusCode::SERVICE_UNAVAILABLE, "the server is deleting old backups of this app");
 const BUSY: Fail = (StatusCode::CONFLICT, "another machine is using this app");
 
 #[derive(Clone, PartialEq)]
@@ -134,6 +135,13 @@ impl Runs {
         self.open.lock().expect("runs").insert(app.into(), run);
     }
 
+    /// The machine that makes a backup now.
+    pub fn running(&self, app: &str) -> Option<String> {
+        let open = self.open.lock().expect("runs");
+        let run = open.get(app).filter(|run| run.phase != Phase::Closed && run.last_seen.elapsed() < LEASE)?;
+        Some(run.machine.clone())
+    }
+
     pub fn clear(&self, app: &str) {
         self.open.lock().expect("runs").remove(app);
     }
@@ -195,12 +203,19 @@ impl Runs {
         Ok((next, before))
     }
 
+    pub fn require_not_closed(&self, app: &str) -> Res<()> {
+        match self.open.lock().expect("runs").get(app) {
+            Some(run) if run.phase == Phase::Closed => Err(DELETING),
+            _ => Ok(()),
+        }
+    }
+
     /// Before every read of repository files.
     pub fn reading(&self, app: &str, machine: &str) -> Res<()> {
         let open = self.open.lock().expect("runs");
         match open.get(app) {
             Some(run) if run.phase == Phase::Closed => {
-                return Err((StatusCode::SERVICE_UNAVAILABLE, "the server is deleting old backups of this app"));
+                return Err(DELETING);
             }
             // It reads for its backup, and the open run is enough to keep the data. Otherwise an app with
             // a backup every 10 minutes would never be cleaned.
@@ -236,9 +251,7 @@ impl Runs {
     }
 }
 
-const BAD_REQUEST: Fail = (StatusCode::BAD_REQUEST, "bad request");
-
-async fn read_text(body: Body, caller: &Caller) -> Res<String> {
+pub async fn read_text(body: Body, caller: &Caller) -> Res<String> {
     let body = to_bytes(body, 64 << 10).await.map_err(|_| BAD_REQUEST)?;
     if sha256_hex(&body) != caller.body_hash {
         return Err((StatusCode::BAD_REQUEST, "the content was damaged on the way"));
@@ -259,12 +272,16 @@ pub async fn begin(vault: &Arc<Vault>, app: &str, caller: &Caller, body: Body) -
     let known: Begin = serde_json::from_str(&read_text(body, caller).await?).map_err(|_| BAD_REQUEST)?;
     require_app(vault, app).await?;
     space::require_reserve(vault)?;
+    space::require_account(vault, app)?;
     let _turn = vault.runs.turn.lock().await;
     vault.runs.in_order(app, machine, *time_ms)?;
+    // When no run is open nobody works here, so a lock is from a cleaning that was cut short.
+    let locked = !store::names(&vault.repo(app).join("locks")).await.map_err(io)?.is_empty();
     let (next, before) = vault.runs.next(app, machine)?;
+    let given = vault.registry.read(app, |book| book.next - 1);
     match next {
         Next::Wait => return Ok(None),
-        Next::Continue => return Ok(Some(vault.registry.given(app).await)),
+        Next::Continue => return given.await.map(Some),
         Next::Start | Next::Tidy => {}
     }
     let give_number = |book: &mut Book| {
@@ -281,9 +298,9 @@ pub async fn begin(vault: &Arc<Vault>, app: &str, caller: &Caller, body: Body) -
         vault.runs.undo(app, before);
         return Err(e);
     }
-    if next == Next::Start {
+    if next == Next::Start && !locked {
         vault.runs.set(app, machine, Phase::Open);
-        return Ok(Some(vault.registry.given(app).await));
+        return given.await.map(Some);
     }
     let (vault, app, machine) = (vault.clone(), app.to_string(), machine.to_string());
     tokio::spawn(async move {
@@ -307,7 +324,7 @@ pub async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<V
         .arg("--repo")
         .arg(vault.repo(app))
         .arg("--password-file")
-        .arg(&vault.config.apps[app].password_file)
+        .arg(vault.password_file(app)?)
         .arg("--no-cache")
         .args(args)
         .stdin(vault.lock.try_clone()?) // empty, and passes the lock on
@@ -321,8 +338,8 @@ pub async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<V
 }
 
 /// The vault decides that a backup exists, not the machine: every part has to be here, and new.
-pub async fn finish(vault: &Vault, app: &str, caller: Caller, body: Body) -> Res<()> {
-    let body = read_text(body, &caller).await?;
+pub async fn finish(vault: &Vault, app: &str, caller: &Caller, body: Body) -> Res<()> {
+    let body = read_text(body, caller).await?;
     let Finish { number, parts, .. } = Finish::parse(&body).ok_or(BAD_REQUEST)?;
     let _turn = vault.runs.turn.lock().await;
     let marker = read_marker(&vault.data, app).map_err(io)?;
@@ -346,6 +363,7 @@ pub async fn finish(vault: &Vault, app: &str, caller: Caller, body: Body) -> Res
         }
         let (nonce, signature) = (caller.nonce.clone(), caller.signature.clone());
         let proof = Proof { time_ms: caller.time_ms, nonce, signature, body: body.clone() };
+        book.asked.remove(&machine);
         book.add(Backup { number, time_ms, machine, keep: false, trashed: None, proof });
         Ok(())
     };

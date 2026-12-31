@@ -1,6 +1,6 @@
 # Working on Respaldo
 
-Self-hosted backups: `crates/agent` (the `respaldo` command), `crates/vault` (storage), `crates/protocol` (shared, signed requests). The panel comes later, in `panel/`. Read `docs/architecture.md` before you change how the parts talk to each other.
+Self-hosted backups: `crates/agent` (the `respaldo` command), `crates/vault` (storage), `crates/protocol` (shared, signed requests). The panel comes later, in `panel/`, and only uses the [socket of the vault](docs/panel-socket.md). Read `docs/architecture.md` before you change how the parts talk to each other.
 
 ## Rules
 
@@ -13,7 +13,7 @@ Self-hosted backups: `crates/agent` (the `respaldo` command), `crates/vault` (st
 - restic is the only program that writes, prunes and checks repositories. Do not write another engine.
 - The agent runs without root, on old and shared machines: a static binary, little memory, little disk space.
 - Everything a user can see is in simple English. No email notifications: that was decided.
-- No interface code before the design in `docs/design` is approved.
+- The interface follows the approved design in `docs/design`. A new kind of element needs the approval of the owner first.
 - The terms (`LICENSE`, `DISCLAIMER.md`) have to be accepted before anything runs. New terms never stop a scheduled backup.
 - Comments say why, not what. Prefer the shortest code that is still clear.
 

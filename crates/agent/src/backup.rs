@@ -1,13 +1,13 @@
 //! The commands that work with backups.
 
 use crate::{
-    config::{Config, FILES, private_dir},
+    config::{Config, FILES, Identity, private_dir, write_private},
     link::{Confirmed, Link, Socket},
     restic::{Space, Stop, command, space, spawn, wait},
     schedule,
 };
 use anyhow::{Context, Result, bail, ensure};
-use respaldo_protocol::{Backup, Finish, say, size, valid_label, valid_name, warn};
+use respaldo_protocol::{Access, Backup, Clock, Finish, say, size, valid_id, valid_label, warn};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -73,14 +73,23 @@ fn lock(config: &Config, name: &str) -> Result<File> {
     }
 }
 
+/// Adds an app to the server, or gets the password of one that is already there. Doing it again changes nothing.
 pub async fn init(config: &Config, name: &str) -> Result<ExitCode> {
-    let app = config.app(name)?;
+    let app = config.known(name)?;
     let _lock = lock(config, name)?;
-    let link = Link::new(config)?;
-    link.create(name).await?;
-    let (socket, mut stop) = (Socket::open(link.clone(), &config.state)?, Stop::listen()?);
-    let mut child = spawn(command(config, app, &socket, name)?.args(["init", "--quiet"]))?;
-    ensure!(wait(&mut child, &mut stop).await?.success(), "the app was not prepared");
+    let (link, id) = (Link::new(config)?, config.id(name));
+    let new = link.create(&id).await?;
+    let Access { password, trust } = link.access(&id).await?;
+    write_private(&app.password_file, &password)?;
+    let mut identity = Identity::load(&config.path)?.context("this machine is not linked any more")?;
+    trust.iter().for_each(|(machine, keys)| keys.iter().for_each(|key| identity.trust(machine, key)));
+    identity.save(&config.path)?;
+    if new {
+        let app = config.app(name)?;
+        let (socket, mut stop) = (Socket::open(link, &config.state)?, Stop::listen()?);
+        let mut child = spawn(command(config, app, &socket, &id)?.args(["init", "--quiet"]))?;
+        ensure!(wait(&mut child, &mut stop).await?.success(), "the app was not prepared");
+    }
     say(format!("{name} is ready. Run: respaldo now {name}"));
     Ok(ExitCode::SUCCESS)
 }
@@ -90,16 +99,16 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
     ensure!(label.is_none_or(valid_label), "a label has 1 to 100 characters, without commas and line breaks");
     let _lock = lock(config, name)?;
     let space = space(config)?;
-    let link = Link::new(config)?;
+    let (link, id) = (Link::new(config)?, config.id(name));
     let last = Last::load(config, name);
-    let number = link.begin(name, last.numbers.clone()).await?;
+    let number = link.begin(&id, last.numbers.clone()).await?;
 
     let (socket, mut stop) = (Socket::open(link.clone(), &config.state)?, Stop::listen()?);
     if space == Space::Tight {
         warn("respaldo: the disk is almost full, so this backup uses less temporary space and takes longer");
     }
     let start = || -> Result<Command> {
-        let mut command = command(config, app, &socket, name)?;
+        let mut command = command(config, app, &socket, &id)?;
         command.args(["backup", "--json", "--host", &config.machine]).args(space.options());
         command.args(label.map(|label| format!("--tag={label}")));
         Ok(command)
@@ -129,7 +138,7 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
     // Written down before the server confirms it, so that a lost answer does not look like a copied key.
     last.save([&last.numbers[..], &[number]].concat());
     let Confirmed { notice } = tokio::select! {
-        confirmed = link.finish(name, &finish) => confirmed?,
+        confirmed = link.finish(&id, &finish) => confirmed?,
         () = stop.requested() => bail!("stopped before the server confirmed the backup"),
     };
     last.save(vec![number]);
@@ -188,7 +197,7 @@ impl Last {
 fn details(backup: &Backup) -> Result<Finish> {
     // The name of the machine is checked because it is printed, and the number because only this one is signed.
     Finish::parse(&backup.proof.body)
-        .filter(|finish| finish.number == backup.number && valid_name(&backup.machine))
+        .filter(|finish| finish.number == backup.number && valid_id(&backup.machine))
         .with_context(|| format!("the server sent damaged details of backup {}", backup.number))
 }
 
@@ -198,19 +207,20 @@ fn verify(config: &Config, app: &str, backup: &Backup) -> Result<()> {
     let keys = config.public(machine);
     ensure!(
         !keys.is_empty(),
-        "backup {number} is from {machine}, a machine without a key in the [trust] part of the configuration"
+        "backup {number} is from {machine}, and the key of that machine is not known here. If you know why {machine} \
+         uses this app, run: respaldo init {app}"
     );
     ensure!(
-        keys.iter().any(|key| backup.is_signed_by(key, app)),
-        "backup {number} does not have the signature of {machine}. If {machine} had another key then, add that public \
-         key to [trust]. If not, someone may have changed the backup on the server"
+        keys.iter().any(|key| backup.is_signed_by(key, &config.id(app))),
+        "backup {number} does not have the signature of {machine}. If {machine} got a new key, run: respaldo init \
+         {app}. If not, someone may have changed the backup on the server"
     );
     Ok(())
 }
 
 pub async fn list(config: &Config, name: &str, json: bool) -> Result<ExitCode> {
     config.app(name)?;
-    let backups = Link::new(config)?.backups(name).await?;
+    let backups = Link::new(config)?.backups(&config.id(name)).await?;
     let mut rows = vec![];
     for backup in &backups {
         let Finish { label, warnings, .. } = details(backup)?;
@@ -252,7 +262,7 @@ pub async fn status(config: &Config, json: bool) -> Result<ExitCode> {
     let (link, mut rows, mut healthy) = (Link::new(config)?, vec![], true);
     let running = schedule::is_running(config);
     for (name, app) in &config.apps {
-        let backups = link.backups_soon(name).await;
+        let backups = link.backups_soon(&config.id(name)).await;
         let last = backups.as_ref().ok().and_then(|backups| backups.iter().rfind(|b| b.trashed.is_none()));
         let (next, late) = (schedule::next(config, name, app), schedule::is_late(config, name, app));
         let failures = schedule::State::load(config, name).failures(running);
@@ -295,9 +305,25 @@ pub async fn status(config: &Config, json: bool) -> Result<ExitCode> {
     Ok(if healthy { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
+/// The panel shows and changes the same times.
+pub async fn schedule(config: &Config, name: &str, at: &[Clock]) -> Result<ExitCode> {
+    let app = config.known(name)?;
+    ensure!(!app.local, "the times of {name} are in {}. Change them there", config.path.display());
+    Link::new(config)?.schedule(&config.id(name), at).await?;
+    let times: Vec<String> = at.iter().map(|time| String::from(*time)).collect();
+    say(match &times[..] {
+        [] => format!("{name} is only backed up by hand"),
+        _ => format!("{name} is backed up at {}. New times apply within 5 minutes", times.join(" and ")),
+    });
+    if let Err(e) = schedule::check_cron(config) {
+        warn(format!("respaldo: but cron has to start it, and {e:#}"));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 pub async fn keep(config: &Config, name: &str, number: u64) -> Result<ExitCode> {
     config.app(name)?;
-    Link::new(config)?.keep(name, number).await?;
+    Link::new(config)?.keep(&config.id(name), number).await?;
     say(format!("Backup {number} of {name} stays until the owner of the server decides otherwise"));
     Ok(ExitCode::SUCCESS)
 }
@@ -315,7 +341,7 @@ pub async fn restore(
     // delete old data as soon as the backup is done.
     let _lock = lock(config, name)?;
     let link = Link::new(config)?;
-    let backups = link.backups(name).await?;
+    let backups = link.backups(&config.id(name)).await?;
     let backup = match number {
         None => backups.iter().rfind(|b| b.trashed.is_none()).with_context(|| format!("{name} has no backups yet"))?,
         Some(n) => backups.iter().find(|b| b.number == n).with_context(|| format!("{name} has no backup {n}"))?,
@@ -336,7 +362,7 @@ pub async fn restore(
     for (part, snapshot) in parts {
         // The files get their old paths below the target, and the databases a folder of their own.
         let target = if part == FILES { target.clone() } else { target.join("respaldo-databases") };
-        let mut command = command(config, app, &socket, name)?;
+        let mut command = command(config, app, &socket, &config.id(name))?;
         command.args(["restore", "--no-lock"]).args(space.options()).arg("--target").arg(target);
         command.args(only.iter().map(|o| format!("--include={o}"))).arg("--").arg(snapshot);
         ensure!(wait(&mut spawn(&mut command)?, &mut stop).await?.success(), "the restore did not finish");

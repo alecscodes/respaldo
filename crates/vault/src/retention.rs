@@ -2,7 +2,7 @@
 //! current time, so a wrong clock cannot make good backups look old.
 
 use respaldo_protocol::{Backup, Finish, Trashed, TrashedBy};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -10,12 +10,19 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const LAST_GOOD: usize = 3;
 
 /// How many days, weeks and months keep a backup. Only those that have one count.
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     daily: usize,
     weekly: usize,
     monthly: usize,
+}
+
+impl Policy {
+    /// True when this one may need a backup that `other` does not.
+    pub fn keeps_more_than(&self, other: &Self) -> bool {
+        self.daily > other.daily || self.weekly > other.weekly || self.monthly > other.monthly
+    }
 }
 
 impl Default for Policy {
