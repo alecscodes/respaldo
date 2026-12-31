@@ -4,9 +4,11 @@ mod admin;
 mod archives;
 mod auth;
 mod catalogue;
+mod check;
 mod download;
 mod link;
 mod maintenance;
+mod offsite;
 mod registry;
 mod retention;
 mod runs;
@@ -58,6 +60,13 @@ struct Args {
     /// Socket for the panel. Whoever can open it can see and change everything except delete at once
     #[arg(long)]
     panel: Option<PathBuf>,
+    /// Folder in which the panel leaves a copy of its data. It becomes a part of the off-site copy
+    #[arg(long)]
+    panel_data: Option<PathBuf>,
+    /// Get everything back from this off-site copy, into empty folders, and stop. The recovery password is in
+    /// RESPALDO_RECOVERY_PASSWORD, and the keys of the other place are in the variables of restic
+    #[arg(long)]
+    recover: Option<String>,
     /// Address to listen on. Put an HTTPS proxy in front of it
     #[arg(long, default_value = "127.0.0.1:8900")]
     listen: String,
@@ -89,6 +98,9 @@ struct Vault {
     registry: registry::Registry,
     downloads: download::Downloads,
     uploading: archives::Uploading,
+    offsite: offsite::Offsite,
+    /// The folder in which the panel leaves a copy of its data.
+    panel_data: Option<PathBuf>,
     /// Held while the vault cleans up.
     cleaning: tokio::sync::Mutex<()>,
     /// What was last said about the space of each app.
@@ -103,6 +115,12 @@ struct Vault {
 impl Vault {
     fn repo(&self, app: &str) -> PathBuf {
         self.data.join("apps").join(app)
+    }
+
+    /// Also when the disk has lost the config, because setting the app up again would delete the key of its backups.
+    async fn is_set_up(&self, app: &str) -> bool {
+        self.repo(app).join("config").exists()
+            || self.registry.read(app, |book| !book.used().is_empty()).await == Ok(true)
     }
 
     fn password_file(&self, app: &str) -> anyhow::Result<PathBuf> {
@@ -256,10 +274,11 @@ async fn route(vault: &Arc<Vault>, request: &Parts, body: Body) -> Res<Response>
             store::read(&path, request.headers.get(header::RANGE).and_then(|range| range.to_str().ok())).await
         }
         Method::POST => {
-            let exists = fs::try_exists(repo.join("config")).await.map_err(io)?;
+            let exists = vault.is_set_up(app).await;
             match kind {
                 "keys" if exists => return Err(deny("machines cannot add keys")),
                 "config" if exists => {} // a retry after a lost answer, or refused by the store
+                "snapshots" => vault.runs.require_open_for_snapshot(app, &caller.machine)?,
                 _ => vault.runs.require_open(app, &caller.machine)?,
             }
             space::require_account(vault, app)?;
@@ -362,7 +381,7 @@ async fn add(vault: &Vault, app: &str, machine: Option<&str>) -> Res<()> {
 
 async fn create(vault: &Vault, app: &str, caller: &Caller) -> Res<Response> {
     let repo = vault.repo(app);
-    if fs::try_exists(repo.join("config")).await.map_err(io)? {
+    if vault.is_set_up(app).await {
         return Err((StatusCode::CONFLICT, "this app is already set up"));
     }
     vault.runs.open_new(app, caller)?;
@@ -405,6 +424,7 @@ async fn main() -> anyhow::Result<()> {
          Read the terms with `respaldo-vault --terms` and check the code. If you accept them, start again with \
          --accept-terms or RESPALDO_ACCEPT_TERMS=yes. If you do not, do not use Respaldo."
     );
+    let (data, config) = (std::path::absolute(data)?, std::path::absolute(config)?);
     // SAFETY: this only changes a number of this process. All that it makes is for its own user, because the names
     // of files can be private too.
     unsafe { libc::umask(0o077) };
@@ -417,7 +437,15 @@ async fn main() -> anyhow::Result<()> {
         "another respaldo-vault, or a restic that it started, already uses {}",
         data.display()
     );
+    let (recover, unfinished) = (args.recover.is_some(), data.join(offsite::UNFINISHED));
+    ensure!(recover || !unfinished.exists(), "the recovery of this server did not end. Start it again with --recover");
+    let mut is_whole = true;
+    if let Some(repository) = args.recover {
+        is_whole =
+            offsite::restore(repository, args.restic.clone(), &data, &config, args.panel_data.as_deref()).await?;
+    }
     let settings = settings::Settings::load(&config, &data)?;
+    let offsite = offsite::Offsite::load(&config)?;
     let config = settings.now();
     let vault = Vault {
         lock,
@@ -433,15 +461,27 @@ async fn main() -> anyhow::Result<()> {
         nonces: Default::default(),
         downloads: Default::default(),
         uploading: Default::default(),
+        offsite,
+        panel_data: args.panel_data,
         cleaning: Default::default(),
         notices: Default::default(),
         spaces: Default::default(),
         pruned: Default::default(),
     };
     let vault = Arc::new(vault);
+    if recover {
+        is_whole &= offsite::tidy_after_restore(&vault).await;
+        std::fs::remove_file(unfinished)?;
+        let what =
+            if is_whole { "Everything is back" } else { "The server is back, but not everything in it: see above" };
+        println!("{what}. Start the vault without --recover");
+        return Ok(());
+    }
     admin::listen(&vault, args.panel.as_deref())?;
     tokio::spawn(maintenance::every_hour(vault.clone()));
     tokio::spawn(archives::work(vault.clone()));
+    tokio::spawn(check::every_day(vault.clone()));
+    tokio::spawn(offsite::work(vault.clone()));
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     println!("listening on {}", listener.local_addr()?);
     axum::serve(listener, Router::new().fallback(handle).with_state(vault)).await?;

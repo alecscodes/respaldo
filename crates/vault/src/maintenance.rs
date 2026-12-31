@@ -10,12 +10,12 @@ use crate::{
     space::{self, Notice, Space},
     store,
 };
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, ensure};
 use respaldo_protocol::warn;
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{fs, time::Instant};
 
-const HOUR: Duration = Duration::from_secs(60 * 60);
+pub const HOUR: Duration = Duration::from_secs(60 * 60);
 const SMALL_PRUNE: &[&str] = &["prune", "--max-repack-size", "0"];
 
 pub async fn every_hour(vault: Arc<Vault>) {
@@ -50,12 +50,13 @@ async fn tend(vault: &Arc<Vault>, app: &str, passed: Duration) {
     let _turn = vault.cleaning.lock().await;
     clean(vault, app, passed).await;
     catalogue::update(vault, app).await;
+    vault.offsite.ask();
 }
 
 /// What the owner should know now.
 pub async fn notices(vault: &Vault, app: &str, space: Option<Space>) -> Vec<Notice> {
-    let copied_key = vault.registry.read(app, Book::notice).await.ok().flatten();
-    copied_key.into_iter().chain(space.and_then(|space| space.notice())).collect()
+    let from_book = vault.registry.read(app, Book::notices).await.unwrap_or_default();
+    from_book.into_iter().chain(space.and_then(|space| space.notice())).collect()
 }
 
 /// Deletes an app that was removed 7 days ago. Until then the owner can bring it back.
@@ -83,8 +84,7 @@ async fn delete(vault: &Vault, app: &str) -> anyhow::Result<()> {
     catalogue::remove(&catalogue::path(vault, app))?;
     let password = vault.settings.now().apps.get(app).map(|app| app.password_file.clone());
     let forget = |config: &mut Config| {
-        config.apps.remove(app);
-        config.machines.values_mut().for_each(|machine| machine.apps.retain(|id| id != app));
+        config.forget(app);
         Ok(())
     };
     vault.settings.change(vault, forget).await.map_err(|(_, why)| anyhow!(why))?;
@@ -100,7 +100,7 @@ async fn clean(vault: &Vault, app: &str, passed: Duration) {
     if let Err(e) = make_room(vault, app, passed).await {
         warn(format!("{app}: cannot clean up, trying again in an hour: {e:#}"));
     }
-    if let Some(notice) = vault.registry.read(app, Book::notice).await.ok().flatten() {
+    for notice in vault.registry.read(app, Book::notices).await.unwrap_or_default() {
         warn(format!("{app}: {}", notice.text));
     }
     let space = match space::measure(vault, app).await {
@@ -116,6 +116,9 @@ async fn clean(vault: &Vault, app: &str, passed: Duration) {
 }
 
 async fn make_room(vault: &Vault, app: &str, passed: Duration) -> anyhow::Result<()> {
+    if vault.registry.read(app, Book::frozen).await == Ok(true) {
+        return Ok(());
+    }
     let default = vault.settings.now().retention;
     let space = space::measure(vault, app).await.context("cannot measure the space")?;
     let over = space.over();
@@ -153,16 +156,20 @@ async fn free(vault: &Vault, app: &str, expired: &[String]) -> anyhow::Result<()
         let ids = expired.iter().map(String::as_str);
         restic_alone(vault, app, &["forget"].into_iter().chain(ids).collect::<Vec<_>>()).await?;
     }
-    if let Err(e) = restic_alone(vault, app, &["prune"]).await {
-        // On a full disk there is no room to rewrite files that are only partly needed. Deleting the others needs none.
-        warn(format!("{app}: {e:#}. Trying with less space"));
-        if let Err(e) = restic_alone(vault, app, SMALL_PRUNE).await {
-            warn(format!("{app}: {e:#}. Trying without what was never confirmed"));
-            prune_after_junk(vault, app).await?;
-        }
+    if vault.registry.read(app, Book::is_missing_data).await == Ok(false) {
+        prune(vault, app).await?;
     }
     // Only now, so that after a sudden stop all of this happens again.
     vault.registry.change(vault, app, sure(|book| book.deleted(expired))).await.map_err(|(_, why)| anyhow!(why))
+}
+
+async fn prune(vault: &Vault, app: &str) -> anyhow::Result<()> {
+    let Err(e) = restic_alone(vault, app, &["prune"]).await else { return Ok(()) };
+    // On a full disk there is no room to rewrite files that are only partly needed. Deleting the others needs none.
+    warn(format!("{app}: {e:#}. Trying with less space"));
+    let Err(e) = restic_alone(vault, app, SMALL_PRUNE).await else { return Ok(()) };
+    warn(format!("{app}: {e:#}. Trying without what was never confirmed"));
+    prune_after_junk(vault, app).await
 }
 
 /// No machine is working, and an earlier restic of this vault has ended: see the lock of the folder. So a lock
@@ -172,14 +179,61 @@ async fn restic_alone(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result
     restic(vault, app, args).await.map(drop)
 }
 
+/// Takes files out of a repository. Without the data in the index, restic on the machines sees that it is missing and
+/// sends it again. What was still good in it stays, and the damaged files too, in a folder of their own.
+pub async fn remove_damaged(vault: &Vault, app: &str, files: &BTreeSet<String>) -> anyhow::Result<()> {
+    let _turn = vault.cleaning.lock().await;
+    ensure!(vault.runs.close(app, true), "the app is in use");
+    let (repo, folder) = (vault.repo(app), vault.data.join("damaged"));
+    let removed = async {
+        runs::forget(vault, app).await?;
+        fs::create_dir_all(&folder).await?;
+        let mut packs = vec![];
+        for file in files.iter().filter(|file| repo.join(file).exists()) {
+            let name = file.rsplit('/').next().unwrap_or_default();
+            if file.starts_with("data/") {
+                // Restic copies it to here first, but not over what is left of the last time.
+                store::remove(&folder.join(format!("pack-{name}"))).await?;
+                packs.push(name);
+            } else if file.starts_with("index/") || file.starts_with("snapshots/") {
+                fs::rename(repo.join(file), folder.join(name)).await?;
+            }
+        }
+        restic(vault, app, &["unlock", "--remove-all"]).await?;
+        if !packs.is_empty() {
+            let mut command = tokio::process::Command::from(runs::command(vault, app)?);
+            let output = command.args(["repair", "packs"]).args(packs).current_dir(&folder).output().await?;
+            ensure!(output.status.success(), "restic repair: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        // Forgets those that are not there at all.
+        if restic(vault, app, &["repair", "index"]).await.is_err() {
+            remove_junk(vault, app).await?;
+        }
+        anyhow::Ok(())
+    };
+    let removed = removed.await;
+    vault.runs.clear(app);
+    removed
+}
+
 /// A machine can send files that restic cannot read, and then restic deletes nothing. Snapshots that belong to
 /// no backup go, and the index is made again from the data.
 async fn prune_after_junk(vault: &Vault, app: &str) -> anyhow::Result<()> {
+    remove_junk(vault, app).await?;
+    restic_alone(vault, app, SMALL_PRUNE).await
+}
+
+async fn remove_junk(vault: &Vault, app: &str) -> anyhow::Result<()> {
+    remove_unconfirmed(vault, app).await?;
+    restic_alone(vault, app, &["repair", "index", "--read-all-packs"]).await
+}
+
+/// Deletes the snapshots that belong to nothing.
+pub async fn remove_unconfirmed(vault: &Vault, app: &str) -> anyhow::Result<()> {
     let folder = vault.repo(app).join("snapshots");
     let used = vault.registry.read(app, Book::used).await.map_err(|(_, why)| anyhow!(why))?;
     for id in store::names(&folder).await?.iter().filter(|id| !used.contains(*id)) {
         store::remove(&folder.join(id)).await?;
     }
-    restic_alone(vault, app, &["repair", "index", "--read-all-packs"]).await?;
-    restic_alone(vault, app, SMALL_PRUNE).await
+    Ok(())
 }

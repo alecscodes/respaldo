@@ -7,7 +7,7 @@ use crate::{
     download::{self, Order},
     io,
     link::{self, Welcome},
-    maintenance,
+    maintenance, offsite,
     registry::{Book, Choice, sure},
     report_path,
     settings::{Config, NO_APP, NO_MACHINE},
@@ -53,7 +53,11 @@ fn router() -> Router<Arc<Vault>> {
         .route("/tokens", post(make_token))
         .route("/machines/{id}", put(set_machine).delete(revoke_machine))
         .route("/{app}", get(list).put(set_app).delete(remove_app))
+        .route("/offsite", put(choose_offsite).delete(stop_offsite))
+        .route("/offsite/kit", get(show_kit))
+        .route("/offsite/key", get(show_key))
         .route("/{app}/back", post(bring_back))
+        .route("/{app}/accept", post(accept))
         .route("/{app}/now", post(back_up_now))
         .route("/{app}/space", get(show_space))
         .route("/{app}/find", get(find))
@@ -116,7 +120,7 @@ async fn overview(State(vault): Shared, Query(filter): Query<Filter>) -> Res<Jso
     Ok(Json(json!({
         "version": env!("CARGO_PKG_VERSION"), "server": public(&vault.settings.key), "started_ms": vault.started,
         "disk": { "free": disk.free, "total": disk.total, "reserve": space::reserve(&vault, &disk) },
-        "retention": config.retention, "accounts": config.accounts, "apps": apps, "machines": machines,
+        "offsite": vault.offsite.status(), "retention": config.retention, "accounts": config.accounts, "apps": apps, "machines": machines,
     })))
 }
 
@@ -151,6 +155,37 @@ async fn set_account(
         Ok(())
     };
     change_settings(vault, change).await
+}
+
+/// Where the off-site copy goes. It is tried at once, and the answer says what is wrong.
+async fn choose_offsite(
+    State(vault): Shared,
+    Json(place): Json<offsite::Place>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    whole(async move { Ok(offsite::choose(&vault, place).await) })
+        .await
+        .expect("only the inner one fails")
+        .map_err(told)?;
+    Ok(StatusCode::OK)
+}
+
+async fn stop_offsite(State(vault): Shared) -> Result<StatusCode, (StatusCode, String)> {
+    offsite::stop(&vault).await.map(|()| StatusCode::OK).map_err(told)
+}
+
+/// The recovery password. Without it nobody can read the copy.
+async fn show_kit(State(vault): Shared) -> Res<Json<offsite::Kit>> {
+    vault.offsite.kit().map(Json)
+}
+
+/// The SSH key that the owner allows on the SFTP server.
+async fn show_key(State(vault): Shared) -> Result<Json<Value>, (StatusCode, String)> {
+    offsite::public_key(&vault).await.map(|key| Json(json!({ "key": key }))).map_err(told)
+}
+
+/// What the other place answers is different every time.
+fn told(error: anyhow::Error) -> (StatusCode, String) {
+    (StatusCode::BAD_GATEWAY, format!("{error:#}"))
 }
 
 async fn show_link(State(vault): Shared, Path(code): Path<String>) -> Res<Json<link::Visit>> {
@@ -198,6 +233,11 @@ async fn remove_app(State(vault): Shared, Path(app): Path<String>) -> Res<Status
 
 async fn bring_back(State(vault): Shared, Path(app): Path<String>) -> Res<StatusCode> {
     change_book(vault, app, Book::bring_back).await
+}
+
+/// The owner has seen why nothing is deleted.
+async fn accept(State(vault): Shared, Path(app): Path<String>) -> Res<StatusCode> {
+    change_book(vault, app, sure(Book::accept)).await
 }
 
 /// Its machines make a backup when they ask for their plan again, within 5 minutes.

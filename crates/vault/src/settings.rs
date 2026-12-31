@@ -65,6 +65,11 @@ impl Config {
         account(machine).is_some() && account(machine) == account(app) && !self.apps.contains_key(app)
     }
 
+    pub fn forget(&mut self, app: &str) {
+        self.apps.remove(app);
+        self.machines.values_mut().for_each(|machine| machine.apps.retain(|id| id != app));
+    }
+
     fn check(&self) -> anyhow::Result<()> {
         for id in self.apps.keys().chain(self.machines.keys()) {
             ensure!(valid_id(id), "{id:?} is not a valid name: use a-z, 0-9 and dashes");
@@ -142,6 +147,7 @@ impl Settings {
             let text = serde_json::to_vec_pretty(&changed).expect("plain data");
             store::replace(&self.path, &text).await.map_err(io)?;
             *self.now.write().expect("settings") = Arc::new(changed);
+            vault.offsite.ask();
         }
         Ok(result)
     }

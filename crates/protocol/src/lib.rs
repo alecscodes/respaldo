@@ -9,7 +9,7 @@ use std::{
     fmt::Display,
     io::Write,
     os::unix::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -360,6 +360,13 @@ pub fn valid_id(id: &str) -> bool {
     id.split_once('.').map_or_else(|| valid_name(id), |(account, name)| valid_name(account) && valid_name(name))
 }
 
+/// A pattern for restic that only matches this path.
+pub fn exactly(path: &Path) -> String {
+    // As restic writes it: without a slash at the end or two in a row.
+    let path = path.components().collect::<PathBuf>().to_string_lossy().replace('\\', "\\\\");
+    ['*', '?', '['].iter().fold(path, |path, special| path.replace(*special, &format!("\\{special}")))
+}
+
 /// The name of the part of a backup that holds its files. The other parts are databases.
 pub const FILES: &str = "files";
 
@@ -391,6 +398,11 @@ mod tests {
 
     fn request<'a>() -> Signed<'a> {
         Signed { method: "POST", target: "/site/data/ab", machine: "m1", time_ms: 1, nonce: "n", body_hash: "b" }
+    }
+
+    #[test]
+    fn special_characters_in_a_path_match_only_themselves() {
+        assert_eq!(exactly(Path::new("/a/b[1]*?\\.db/")), r"/a/b\[1]\*\?\\.db");
     }
 
     #[test]

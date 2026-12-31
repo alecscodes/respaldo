@@ -1,8 +1,8 @@
 //! Databases go straight from their own dump program into restic: no temporary file, and no password
 //! on a command line, which other users of the machine can see.
 
-use crate::ignore::exactly;
 use anyhow::{Context, Result, ensure};
+use respaldo_protocol::exactly;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use std::{

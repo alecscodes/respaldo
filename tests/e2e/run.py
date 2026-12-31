@@ -22,7 +22,7 @@ class Bench:
         self.home, self.srv = self.dir + '/home', self.dir + '/srv'
         self.vault = None
         self.app = 'me.site'  # the one that is checked in the end
-        os.makedirs(self.home), os.makedirs(self.srv)
+        os.makedirs(self.home), os.makedirs(self.srv), os.makedirs(self.dir + '/panel')  # as empty as before the panel starts
         os.chmod(self.dir, 0o755)
         # The test user may not be allowed into the folder of the project.
         self.bin = self.dir + '/bin'
@@ -117,7 +117,7 @@ class Bench:
     # Vault
 
     def vault_command(self):
-        return [self.bin + '/respaldo-vault', '--data', self.srv, '--config', self.dir + '/secrets/vault.json', '--listen', f'127.0.0.1:{self.port}', '--restic', self.bin + '/restic', '--accept-terms']
+        return [self.bin + '/respaldo-vault', '--data', self.srv, '--config', self.dir + '/secrets/vault.json', '--listen', f'127.0.0.1:{self.port}', '--restic', self.bin + '/restic', '--panel-data', self.dir + '/panel', '--accept-terms']
 
     def start_vault(self):
         limit = time.time() + 60
@@ -135,7 +135,9 @@ class Bench:
 
     def stop_vault(self):
         """Also waits for a restic that the vault started."""
-        self.kill_vault()
+        self.kill_vault(), self.wait_unlocked()
+
+    def wait_unlocked(self):
         with open(self.srv + '/lock') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
 
@@ -564,6 +566,7 @@ def retention(b):
     restic, hold = b.bin + '/restic', b.dir + '/hold-'
     os.rename(restic, restic + '.real')
     write(restic, f"""#!/bin/sh
+case " $* " in *" check "*) sleep 3;; esac # the daily check also begins after the start, and must not delay this
 {restic}.real "$@"; code=$?
 for step in forget prune; do
     case " $* " in *" $step "*) [ -e {hold}$step ] && mv {hold}$step {hold}$step.reached && sleep 1;; esac
@@ -1130,6 +1133,11 @@ def panel(b):
     b.owner('PUT', 'accounts/me', 10), b.run('init', 'extra', machine='m3')
     b.check('account' in b.run('now', 'extra', code=1, machine='m3').err, 'and a new app counts from its first piece')
     b.owner('PUT', 'accounts/me', None), b.run('now', 'site')
+    before = book()
+    long = [{**before['backups'][-1], 'proof': {**before['backups'][-1]['proof'], 'body': json.dumps({**json.loads(before['backups'][-1]['proof']['body']), 'more': 'x' * 60000})}}] * 600
+    change_file(b, b.srv + '/state/me.site.json', backups=long)
+    b.check('too many backups' in b.run('now', 'site', code=1).err, 'an account cannot fill the memory of the server')
+    change_file(b, b.srv + '/state/me.site.json', **before)
 
     b.owner('DELETE', 'me.site')
     b.check('was removed' in b.run('now', 'site', code=1).err and len(book()['backups']) == 6, 'an app that the owner removes is closed, and still there')
@@ -1343,7 +1351,180 @@ def uploads(b):
     trashed = lambda: [x['number'] for x in b.owner('GET', archives) if x['trashed']]
     b.wait(lambda: trashed() == [1, 4], 'retention is about the backups of machines, and not about uploads')
     five = [start(files[:1])['id'] for _ in range(5)]
-    start(files, code=409), [b.owner('DELETE', f'{archives}/uploads/{id}') for id in five]
+    here = os.listdir(b.srv + '/archives')
+    start(files, code=409), b.check(os.listdir(b.srv + '/archives') == here, 'an upload that is refused leaves nothing behind')
+    [b.owner('DELETE', f'{archives}/uploads/{id}') for id in five]
+
+
+def change_file(b, path, **values):
+    """Changes a file of the vault while it is stopped."""
+    b.stop_vault()
+    content = json.load(open(path))
+    content.update(values), write(path, json.dumps(content))
+    b.start_vault()
+
+
+def many_files(b):
+    """One app with a large file and 150 small ones, and a backup of it."""
+    data = b.home + '/data/'
+    os.makedirs(data + 'many'), blob(data + 'big.bin', 40, 1)
+    for n in range(150):
+        write(f'{data}many/{n}', 'x' * n)
+    b.setup(apps=(('m1', 'site'),)), b.run('now', 'site')
+    return data
+
+
+def damaged(b):
+    """Data that the disk of the server loses, and a machine that suddenly has other files."""
+    data, off, book = many_files(b), b.dir + '/off', b.srv + '/state/me.site.json'
+    lost = lambda: json.load(open(book))['damage']
+    state = lambda: b.owner('GET', 'overview')
+    kinds = lambda: [x['kind'] for x in state()['apps'][0]['notices'] if x['kind'] in ('damaged', 'many-changes')]
+    checked = lambda: json.load(open(book))['checked_ms']
+    whole = lambda pack: os.path.exists(pack) and hashlib.sha256(open(pack, 'rb').read()).hexdigest() == os.path.basename(pack)
+
+    files = lambda folder: glob.glob(f'{b.srv}/apps/me.site/{folder}')
+    largest = lambda: max(files('data/*/*'), key=os.path.getsize)
+
+    def change(file, length=None):
+        """As a bad disk would."""
+        os.chmod(file, 0o600)
+        with open(file, 'r+b') as content:
+            content.truncate(length) if length else (content.seek(100), content.write(b'damaged'))
+    b.owner('PUT', 'offsite', {'repository': off}), b.wait(lambda: state()['offsite']['last_ms'], 'with an off-site copy')
+    b.stop_vault(), os.rename(off, off + '-away')
+    pack, listed = largest(), [json.loads(b.restic('cat', 'index', os.path.basename(x)).stdout) for x in files('index/*')]
+    trees = [x['id'] for index in listed for x in index['packs'] if x['blobs'][0]['type'] == 'tree']
+    broken = [pack, *files('data/*/' + trees[0]), files('index/*')[0], *files('snapshots/*'), *files('keys/*'), files('config')[0]]
+    config, _ = open(broken[-1], 'rb').read(), [change(x) for x in broken]
+    # The part of the check that has this file: restic counts by the first byte of its name.
+    change_file(b, book, checks=int(os.path.basename(pack)[:2], 16) % 30, checked_ms=None)
+    b.wait(lambda: kinds() == ['damaged'], 'the vault checks a part of the data every day, and tells the owner what is damaged')
+    b.check(os.path.exists(pack) and checked() is None, 'while the other place does not answer, nothing is given up')
+    b.stop_vault(), shutil.rmtree(os.path.dirname(pack))  # and then even its folder
+    os.rename(off + '-away', off), b.start_vault(), b.wait(checked, 'later it answers')
+    b.check(all(whole(x) for x in broken[:-1]) and open(broken[-1], 'rb').read() == config and kinds() == [] and b.restic('check', '--read-data', '--no-lock').returncode == 0, 'and everything comes back from there')
+    b.stop_vault(), [os.remove(x) for x in files('keys/*')], change_file(b, book, checked_ms=None), b.wait(checked, 'when the key of the repository is gone')
+    b.check(kinds() == [] and b.restic('check', '--no-lock').returncode == 0, 'it comes back too')
+    b.owner('DELETE', 'offsite'), b.check(state()['offsite'] is None, 'the copy can be stopped')
+    write(data + 'new.txt', 'new'), b.run('now', 'site')
+    b.stop_vault(), change(largest(), length=1000), change_file(b, book, checked_ms=None)
+    b.wait(checked, 'without a copy')
+    b.check(kinds() == ['damaged'] and 'backup 1, 2 needs, for example for ' + data + 'big.bin' in state()['apps'][0]['notices'][0]['text'] and os.listdir(b.srv + '/damaged'), 'the owner hears which backups need a file that became too short, and it is taken out')
+    known = lost()['files']
+    b.owner('POST', 'me.site/accept'), b.check(kinds() == [], 'the owner can accept that')
+    change_file(b, book, checked_ms=None), b.wait(checked, 'the next check')
+    b.check(kinds() == [] and lost()['files'] == known, 'does not say it again')
+    b.stop_vault(), change(largest()), change_file(b, book, checks=int(os.path.basename(largest())[:2], 16) % 30, checked_ms=None), b.wait(checked, 'when more is lost')
+    b.check(kinds() == ['damaged'] and len(lost()['files']) > len(known), 'the owner hears about it, although they accepted what was lost before')
+    # Restic says once that it had to send a file again, and counts it as an error.
+    b.run('now', 'site', code=3), b.run('now', 'site'), change_file(b, book, checked_ms=None), b.wait(checked, 'the next backup')
+    b.check(kinds() == [] and b.restic('check', '--read-data', '--no-lock').returncode == 0, 'sends again what was lost')
+
+    b.stop_vault(), [os.remove(x) for x in files('index/*')], change_file(b, book, checked_ms=None), b.wait(checked, 'when an index is gone')
+    b.check(kinds() == [] and b.restic('check', '--no-lock').returncode == 0, 'restic makes it again, and nothing is lost')
+
+    trashed = lambda: [x['number'] for x in b.owner('GET', 'me.site') if x['trashed']]
+    for n in range(100):
+        os.remove(f'{data}many/{n}')
+    b.run('now', 'site'), b.wait(lambda: kinds() == ['many-changes'], 'when most files are gone, the owner hears about it')
+    before = trashed()
+    b.owner('PUT', 'me.site', {'retention': {'daily': 1, 'weekly': 0, 'monthly': 0}, 'limit_mb': None, 'at': []}), b.run('now', 'site'), time.sleep(1)
+    b.check(trashed() == before, 'and nothing is deleted')
+    b.owner('POST', 'me.site/accept'), b.wait(lambda: kinds() == [] and len(trashed()) > len(before), 'until the owner accepts it')
+
+
+def offsite(b):
+    """A second copy somewhere else, and a new server after the old one is lost."""
+    data, off = many_files(b), b.dir + '/off'
+    for bad in ('off', 'sftp:-oProxyCommand=x:/y', 'sftp://x@-oProxyCommand=x/y', 'sftp:x/y@-oProxyCommand=x:/z', b.srv + '/off', 'rest:http://x', 's3:'):
+        b.check('use s3:, b2:' in b.owner('PUT', 'offsite', {'repository': bad}, code=502), f'{bad} is refused before restic sees it')
+    b.owner('PUT', 'offsite', {'repository': off, 'environment': {'LD_PRELOAD': 'x'}}, code=502), b.owner('GET', 'offsite/kit', code=404)
+    write(b.dir + '/secrets/passwords/offsite.json', 'old')
+    old_key = b.owner('GET', 'offsite/key')['key']
+    b.check(old_key.startswith('ssh-ed25519 ') and b.owner('GET', 'offsite/key')['key'] == old_key, 'there is one key for an SFTP server')
+    b.owner('PUT', 'offsite', {'repository': off})
+    state = lambda: b.owner('GET', 'overview')
+    done = lambda: state()['offsite']['last_ms'] is not None
+    b.wait(done, 'everything is copied to the other place')
+    kit = b.owner('GET', 'offsite/kit')
+
+    env = {'RESTIC_PASSWORD': kit['password'], 'PATH': '/usr/bin:/bin', 'HOME': b.dir}
+
+    def copy(*args, **options):
+        return subprocess.run([b.bin + '/restic', '-r', off, '--no-cache', *args], env=env, capture_output=True, text=True, check=True, **options).stdout
+    copies = lambda tag: len(json.loads(copy('snapshots', '--json', '--no-lock', '--tag', tag)))
+    b.check(kit['repository'] == off and copies('me.site') == copies('server') == 1 and 'password' not in str(state()['offsite']), 'and can be opened with the recovery password')
+    secrets = copy('ls', 'latest', '--tag', 'server')
+    b.check('/server.key' in secrets and '/passwords/me.site' in secrets and 'catalogue' not in secrets, 'the keys of the server are in it')
+    b.check(re.findall('/.*offsite.*', secrets) == ['/passwords/offsite.json'], 'and what belongs to the copy itself is not')
+    write(data + 'new.txt', 'new'), b.run('now', 'site'), b.wait(lambda: copies('me.site') == 2, 'a new backup is copied at once')
+
+    # The copies of an app that is gone stay for 30 days, and the newest one of all others stays for good.
+    b.owner('DELETE', 'offsite'), b.owner('GET', 'offsite/kit', code=404), b.check(state()['offsite'] is None, 'the copy can be stopped')
+    b.owner('PUT', 'offsite', {'repository': off})
+    for tag, time_ in (('me.gone', '2020-01-01 00:00:00'), ('me.site', '2020-01-01 00:00:00')):
+        copy('backup', '--host', 'respaldo', '--tag', tag, '--time', time_, b.home + '/m1/config.toml')
+    b.wait(done, 'the other place can be used again'), change_file(b, b.dir + '/secrets/offsite.json', last_ms=0)
+    day = lambda **values: change_file(b, b.dir + '/secrets/offsite.json', last_ms=0, **values)
+    b.wait(lambda: state()['offsite']['last_ms'] > 0, 'once a day old copies go')
+    b.check(copies('me.gone') == 0 and copies('me.site') >= 3 and '2020-' not in copy('snapshots', '--json', '--no-lock'), 'and only those')
+
+
+    cut = subprocess.Popen([b.bin + '/restic', '-r', off, '--no-cache', 'check', '--read-data', '--limit-download', '50'], env=env, stdout=subprocess.DEVNULL)
+    b.wait(lambda: any(len(x) == 64 for x in os.listdir(off + '/locks')), 'a check of the copy is cut short, and leaves its lock')
+    cut.kill(), cut.wait(), os.remove(max(glob.glob(off + '/data/*/*'), key=os.path.getsize))
+    root = json.loads(copy('snapshots', '--json', '--no-lock', '--tag', 'me.site'))[-1]['tree']
+    packs = [x for name in os.listdir(off + '/index') for x in json.loads(copy('cat', 'index', name, '--no-lock'))['packs']]
+    folders = next(glob.glob(off + '/data/*/' + x['id'])[0] for x in packs if root in [blob['id'] for blob in x['blobs']])
+    os.chmod(folders, 0o600)
+    with open(folders, 'r+b') as content:
+        content.write(b'damaged' * 20)
+    write(data + 'new.txt', 'newer'), b.run('now', 'site')
+    b.wait(lambda: 'here or in the copy' in (state()['offsite']['problem'] or ''), 'when the copy has lost something, a new one can fail')
+    day(), b.wait(lambda: 'the copy is damaged' in (state()['offsite']['problem'] or ''), 'once a day the owner hears why')
+    day(), b.wait(lambda: state()['offsite']['last_ms'] > 0 and state()['offsite']['problem'] is None, 'and it is sent again')
+
+    b.owner('PUT', 'me.site', {'retention': None, 'limit_mb': 5000, 'at': ['04:00']})
+    snapshots = lambda: set(os.listdir(b.srv + '/apps/me.site/snapshots'))
+    confirmed = snapshots()
+    b.restic('backup', '--quiet', b.home + '/m1/config.toml')
+    unconfirmed = snapshots() - confirmed
+    os.remove(max(glob.glob(b.srv + '/apps/me.site/data/*/*'), key=os.path.getsize)), b.run('now', 'site')
+    before = b.owner('GET', 'me.site')
+    newest = lambda: json.loads(copy('dump', 'latest', '--tag', 'me.site', '/offsite/me.site.json'))['backups'][-1]['number']
+    b.wait(lambda: newest() == before[-1]['number'], 'the last backup is copied, without a file that the disk has just lost')
+    os.rename(off, off + '-away'), b.run('now', 'site'), b.wait(lambda: state()['offsite']['problem'], 'the one after it is not')
+    b.stop_vault(), os.rename(off + '-away', off)
+    [copy('backup', '--host', 'respaldo', '--tag', tag, '--time', '2100-01-01 00:00:00', b.home + '/m1/config.toml') for tag in ('me.site', 'server')]
+    kept = json.load(open(b.dir + '/secrets/offsite.json'))
+    shutil.copytree(off, off + '-less'), os.remove(max(glob.glob(off + '-less/data/*/*'), key=os.path.getsize))
+    os.rename(b.dir + '/secrets', b.dir + '/lost-secrets'), os.rename(b.srv, b.dir + '/lost'), os.makedirs(b.srv)
+    os.mkdir(b.dir + '/secrets', 0o700), sh('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', b.dir + '/new.key'), shutil.copy(b.dir + '/new.key', b.dir + '/secrets/offsite.key')
+    command, password = [*b.vault_command(), '--recover', off], lambda text: {'RESPALDO_RECOVERY_PASSWORD': text}
+    recover = lambda text: subprocess.run(command, env=password(text), capture_output=True, text=True)
+    r = recover('wrong')
+    b.check(r.returncode == 1 and 'password' in r.stderr and not os.path.exists(b.dir + '/secrets/vault.json'), 'a wrong recovery password opens nothing')
+    cut = subprocess.Popen(command, env=password(kit['password']), stderr=subprocess.DEVNULL)
+    b.wait(lambda: os.path.exists(b.srv + '/apps/me.site'), 'a recovery is cut short'), cut.kill(), cut.wait(), b.wait_unlocked()
+    half = subprocess.run(b.vault_command(), capture_output=True, text=True)
+    b.check(half.returncode == 1 and 'Start it again with --recover' in half.stderr, 'the server does not start with half of the backups')
+    r = recover(kit['password'])
+    b.check(r.returncode == 0 and 'Everything is back' in r.stdout, 'a new server gets everything back' + r.stderr)
+    b.check(len(unconfirmed) == 1 and not unconfirmed & snapshots(), 'without what belongs to no backup')
+    b.check(open(b.dir + '/secrets/offsite.key').read() == open(b.dir + '/new.key').read() and not os.path.exists(b.dir + '/secrets/offsite.key.pub'), 'and keeps its own key for the other place')
+    b.check(recover(kit['password']).returncode == 1, 'and never on top of another one')
+    less = [b.bin + '/respaldo-vault', '--data', b.dir + '/less', '--config', b.dir + '/less-secrets/vault.json', '--restic', b.bin + '/restic', '--accept-terms', '--recover', off + '-less']
+    r = subprocess.run(less, env=password(kit['password']), capture_output=True, text=True)
+    b.check(r.returncode == 0 and 'Everything' not in r.stdout and 'not everything in it' in r.stdout and 'damaged data' in r.stderr and 'in use' not in r.stderr, 'when the copy has lost something, everything else comes back, and it says so ' + r.stdout + r.stderr)
+    b.check(all(hashlib.sha256(open(x, 'rb').read()).hexdigest() == os.path.basename(x) for x in glob.glob(b.dir + '/less/apps/me.site/data/*/*')), 'no file with holes is left')
+    b.start_vault()
+    after = b.owner('GET', 'me.site')
+    b.check([(x['number'], x['parts']) for x in after] == [(x['number'], x['parts']) for x in before] and state()['apps'][0]['backups']['choice']['at'] == ['04:00'], 'with all backups that were copied, and the settings')
+    b.run('restore', 'site', '--target', b.home + '/back')
+    b.check(open(b.home + '/back' + data + 'big.bin', 'rb').read() == open(data + 'big.bin', 'rb').read(), 'the machine trusts it, and its signed backups can be restored')
+    b.check(json.loads(b.run('now', 'site', '--json').out)['backup'] > 1000 and [x for x in state()['apps'][0]['notices'] if x['kind'] != 'disk-low'] == [], 'and goes on with new backups')
+    b.wait(done, 'which are copied too'), b.check(json.load(open(b.dir + '/secrets/offsite.json'))['password'] == kept['password'], 'with the same recovery password')
 
 
 def leave_lock(b):
@@ -1400,7 +1581,7 @@ def rules(b):
     b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, linking, panel, copied_key, retention, space, databases, schedule, full_disk, full_server, slow_connection, restore, rules, files, uploads)}
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, linking, panel, copied_key, retention, space, databases, schedule, full_disk, full_server, slow_connection, restore, rules, files, uploads, damaged, offsite)}
 
 
 def main():

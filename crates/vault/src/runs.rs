@@ -21,7 +21,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{fs, process::Command, time::Instant};
+use tokio::{process::Command, time::Instant};
 
 /// How long a silent machine keeps other machines out. Restic renews its lock every 5 minutes, so
 /// a machine that is only reading files is not silent.
@@ -49,9 +49,15 @@ struct Run {
     machine: String,
     last_seen: Instant,
     phase: Phase,
+    /// How many snapshots it has sent.
+    snapshots: usize,
 }
 
 impl Run {
+    fn new(machine: &str, phase: Phase) -> Self {
+        Self { machine: machine.into(), last_seen: Instant::now(), phase, snapshots: 0 }
+    }
+
     /// True while another machine has to wait.
     fn keeps_out(&self, other: &str) -> bool {
         self.machine != other
@@ -113,8 +119,7 @@ impl Vault {
         if open.get(app).is_some_and(|run| run.keeps_out(name)) {
             return None;
         }
-        let run = Run { machine: name.into(), last_seen: Instant::now(), phase: Phase::Preparing };
-        let before = open.insert(app.into(), run);
+        let before = open.insert(app.into(), Run::new(name, Phase::Preparing));
         Some(Claim(self.clone(), app.into(), before))
     }
 
@@ -188,8 +193,7 @@ impl Runs {
     }
 
     fn set(&self, app: &str, machine: &str, phase: Phase) {
-        let run = Run { machine: machine.into(), last_seen: Instant::now(), phase };
-        self.open.lock().expect("runs").insert(app.into(), run);
+        self.open.lock().expect("runs").insert(app.into(), Run::new(machine, phase));
     }
 
     /// The machine that makes a backup now.
@@ -211,7 +215,7 @@ impl Runs {
         if runs.get(app).is_some_and(|run| run.keeps_out(machine)) {
             return Err(BUSY);
         }
-        runs.insert(app.into(), Run { machine: machine.into(), last_seen: Instant::now(), phase: Phase::Open });
+        runs.insert(app.into(), Run::new(machine, Phase::Open));
         Ok(())
     }
 
@@ -225,6 +229,21 @@ impl Runs {
             Some(run) if run.keeps_out(machine) => Err(BUSY),
             _ => Err((StatusCode::CONFLICT, "no backup is open for this app")),
         }
+    }
+
+    /// The same for a snapshot. A backup has one for each of its parts, and the vault remembers all that it sees.
+    pub fn require_open_for_snapshot(&self, app: &str, machine: &str) -> Res<()> {
+        const MOST: usize = 1000;
+        self.require_open(app, machine)?;
+        let mut open = self.open.lock().expect("runs");
+        let sent = open.get_mut(app).map_or(0, |run| {
+            run.snapshots += 1;
+            run.snapshots
+        });
+        if sent > MOST {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "one backup cannot have so many parts"));
+        }
+        Ok(())
     }
 
     /// Refuses a request that was held up on the way and arrives after a later one. It would open a run that
@@ -256,7 +275,7 @@ impl Runs {
             None => Next::Start,
         };
         let phase = if next == Next::Continue { Phase::Open } else { Phase::Preparing };
-        runs.insert(app.into(), Run { machine: machine.into(), last_seen: Instant::now(), phase });
+        runs.insert(app.into(), Run::new(machine, phase));
         Ok((next, before))
     }
 
@@ -299,7 +318,7 @@ impl Runs {
         {
             return false;
         }
-        open.insert(app.into(), Run { machine: String::new(), last_seen: Instant::now(), phase: Phase::Closed });
+        open.insert(app.into(), Run::new("", Phase::Closed));
         true
     }
 
@@ -321,7 +340,7 @@ pub async fn read_text(body: Body, caller: &Caller) -> Res<String> {
 }
 
 pub async fn require_app(vault: &Vault, app: &str) -> Res<()> {
-    if !fs::try_exists(vault.repo(app).join("config")).await.map_err(io)? {
+    if !vault.is_set_up(app).await {
         return Err((StatusCode::NOT_FOUND, "this app is not set up yet"));
     }
     Ok(())
@@ -334,6 +353,7 @@ pub async fn begin(vault: &Arc<Vault>, app: &str, caller: &Caller, body: Body) -
     require_app(vault, app).await?;
     space::require_reserve(vault)?;
     space::require_account(vault, app)?;
+    vault.registry.require_room(app).await?;
     let _turn = vault.runs.turn.lock().await;
     vault.runs.in_order(app, machine, *time_ms)?;
     // When no run is open nobody works here, so a lock is from a cleaning that was cut short.
@@ -541,6 +561,19 @@ mod tests {
         runs.set("site", "m1", Phase::Open);
         assert_eq!(runs.require_open("site", "m2"), Err(BUSY));
     }
+
+    #[test]
+    fn one_run_cannot_fill_the_memory_with_snapshots() {
+        let runs = Runs::default();
+        assert!(runs.require_open_for_snapshot("site", "m1").is_err());
+        runs.set("site", "m1", Phase::Open);
+        for _ in 0..1000 {
+            assert_eq!(runs.require_open_for_snapshot("site", "m1"), Ok(()));
+        }
+        assert_eq!(runs.require_open_for_snapshot("site", "m1").unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(runs.require_open("site", "m1"), Ok(()));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn data_is_only_deleted_while_nobody_uses_it() {
         let runs = Runs::default();

@@ -20,6 +20,7 @@ A good answer is `200`. Any other one has a sentence in English as its body, whi
 | `POST /alex.site/now` | | Its machines make a backup the next time cron starts them, within 5 minutes |
 | `GET /alex.site/space` | | What is used, and what deleting each backup would free. Restic counts, so this can take a while |
 | `POST /alex.site/12/keep` | | Also `unkeep`, `trash` and `untrash` |
+| `POST /alex.site/accept` | | The owner has looked at the notice `damaged` or `many-changes`, and old backups may be deleted again |
 | `POST /alex.site/trust/alex.web-1` | | The owner has looked at the alarm about a copied key |
 
 Files of the backups. The vault keeps a list of them, which is ready a few minutes after a backup. Lists come in pages of 1000, and `skip` asks for the next one. `part` is `files` or the name of a database. Without it, a request is about all parts. The files of an upload can be in several parts, `files`, `files-2` and so on. Until the first list is ready the answer is `404`.
@@ -31,6 +32,15 @@ Files of the backups. The vault keeps a list of them, which is ready a few minut
 | `GET /alex.site/versions?machine=alex.web-1&path=/a.txt` | | Every version of one file, oldest first |
 | `GET /alex.site/12/compare/14` | | What is different between two backups of one machine: `change` is `added`, `removed` or `changed`, with the size `before` and `after` |
 | `POST /alex.site/12/ticket` | `{"format": "zip", "places": [{"part": "files", "path": "/home/alex/www"}]}` | Answers with a `ticket`. The browser downloads from `/-/files/<ticket>/<any name>` on the public address of the vault, until a day after its last request. An account can have 4 downloads at the same time and the server 8, more get `503`. The format is `zip`, `tar`, `file` for one file, or `view` to show one of at most 10 MB. A view is never run as a program: only common pictures are pictures, everything else is text. A name that is no text can only be downloaded with the folder that has it. In a ZIP its bytes are written like `%E9`, and `\` is `%5C` |
+
+The off-site copy. These four can fail in ways that the vault cannot know, and then the answer `502` has what restic said.
+
+| Request | Body | What it does |
+|---|---|---|
+| `PUT /offsite` | `{"repository": "s3:https://s3.example.com/bucket", "environment": {"AWS_ACCESS_KEY_ID": "...", "AWS_SECRET_ACCESS_KEY": "..."}}` | Tries the place, prepares it, and copies everything there from now on. Also `b2:bucket:folder` with `B2_ACCOUNT_ID` and `B2_ACCOUNT_KEY`, `sftp:user@host:/folder` (`sftp://user@host:2222//folder` for another port), or the path of another disk |
+| `DELETE /offsite` | | Stops copying. What is there stays, and the recovery password too |
+| `GET /offsite/key` | | The public `key` that the owner has to allow on the SFTP server first |
+| `GET /offsite/kit` | | The `repository`, the recovery `password`, and the `region` of S3 or `null`. `404` without a copy. For SFTP the owner also needs a way to sign in there |
 
 Uploads. They go into the app `archives` of an account, which the vault makes with the first one.
 
@@ -50,11 +60,11 @@ The browser then talks to the vault itself, with the ticket:
 
 The answer of `GET /overview`, with times in milliseconds since 1970 and sizes in bytes:
 
-- `version`, `server` (its public key), `started_ms`, `disk` with `free`, `total` and `reserve`, the `retention` of the server and the limits of the `accounts` in MB
+- `version`, `server` (its public key), `started_ms`, `disk` with `free`, `total` and `reserve`, `offsite` with `repository`, `last_ms` when everything was copied last, `problem` and `running`, or `null`, the `retention` of the server and the limits of the `accounts` in MB
 - `apps`, each with:
   - `id` and `running`, the machine that makes a backup now
   - `space` with `used` and `limit`, or `null` while it was not measured yet
-  - `notices`: what the owner should know, as `kind` (`disk-full`, `over-limit`, `near-limit`, `disk-low`, `copied-key`) and `text`. The kind stays the same while the text may change
+  - `notices`: what the owner should know, as `kind` (`disk-full`, `over-limit`, `near-limit`, `disk-low`, `copied-key`, `damaged`, `many-changes`) and `text`. The kind stays the same while the text may change
   - `backups` with the `count` and the `last` of those that are not in the trash, the `choice` of the owner, the machines that were `asked` for a backup, and `removed_ms`, how long ago the app was removed
 - `machines`, each with `id`, `apps`, `revoked`, `public`, `fingerprint`, `seen_ms` (`null` when it was not heard since `started_ms`) and `report`, what it last said about itself:
   - `version`, `system`, and for each of its `apps` the `paths`, `exclude`, `databases`, the times `at`, `local` when they are set on the machine, `next`, `late` and `failures`. `next` is in seconds. A machine writes this itself, so the panel shows it as text and believes nothing in it

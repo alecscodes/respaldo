@@ -149,7 +149,7 @@ pub async fn order(vault: &Vault, app: &str, number: u64, Order { format, places
         (Format::View | Format::File, [(_, _, entry)]) if entry.kind == "file" => {}
         _ => return Err(crate::BAD_REQUEST),
     }
-    Ok(vault.downloads.tickets.give(Ticket { app: app.into(), number, format, items }))
+    Ok(vault.downloads.tickets.give(app, Ticket { app: app.into(), number, format, items }))
 }
 
 /// The answer to the browser. Whatever is in the file, it cannot do anything there: no scripts, no access to the

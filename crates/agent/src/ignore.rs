@@ -1,10 +1,8 @@
 //! What a backup leaves out, as patterns for restic.
 
 use anyhow::{Context, Result};
-use std::{
-    io::ErrorKind,
-    path::{Path, PathBuf},
-};
+use respaldo_protocol::exactly;
+use std::{io::ErrorKind, path::Path};
 
 const FILE: &str = ".respaldoignore";
 
@@ -36,13 +34,6 @@ fn pattern(folder: &Path, line: &str) -> Option<String> {
     Some(format!("{not}{}/{anywhere}{}", folder.trim_end_matches('/'), rule.trim_start_matches('/')))
 }
 
-/// A pattern that only matches this path.
-pub fn exactly(path: &Path) -> String {
-    // As restic writes it: without a slash at the end or two in a row.
-    let path = path.components().collect::<PathBuf>().to_string_lossy().replace('\\', "\\\\");
-    ['*', '?', '['].iter().fold(path, |path, special| path.replace(*special, &format!("\\{special}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,10 +55,5 @@ mod tests {
             assert_eq!(pattern(Path::new("/a//b/"), line).as_deref(), expected, "{line:?}");
         }
         assert_eq!(pattern(Path::new("/"), "/tmp").unwrap(), "/tmp");
-    }
-
-    #[test]
-    fn special_characters_in_a_path_match_only_themselves() {
-        assert_eq!(exactly(Path::new("/a/b[1]*?\\.db/")), r"/a/b\[1]\*\?\\.db");
     }
 }
