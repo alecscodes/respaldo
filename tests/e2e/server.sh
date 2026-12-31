@@ -87,4 +87,6 @@ respaldo now site
 respaldo list site
 [ "$(owner GET me.site | grep -o '"number":' | wc -l)" = 2 ]
 ok "and the machine goes on by itself"
-rm -rf "$work"
+docker compose stop vault
+docker compose run --rm --entrypoint rm vault -r /copy/respaldo # it belongs to the user of the vault
+rm -r "$work"
