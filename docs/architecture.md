@@ -3,11 +3,11 @@
 ## One backup, step by step
 
 1. `respaldo now site` takes a lock, so that two backups of the same app never run at once on a machine. It checks the free space.
-2. It asks the vault to **begin**. A request that was held up on the way and arrives after a later one is refused. The vault writes a marker that says which machine has a run open and which backups already existed. Every piece it sends and every renewal of the restic lock keeps the run open. After 15 minutes without one, another machine may begin.
+2. It asks the vault to **begin**. A request that was held up on the way and arrives after a later one is refused. The vault gives the backup its number, which is never used again even if the backup is cut short, and writes a marker that says which machine has a run open and which backups already existed. Every piece it sends and every renewal of the restic lock keeps the run open. After 15 minutes without one, another machine may begin.
 3. If a marker was already there, the last run was cut short. The vault first removes the stale lock and runs `restic repair index`, so that everything that already arrived is used.
 4. The agent starts restic. Restic talks to a private socket. The agent signs each request and sends it to the vault, again and again if it has to, for up to 20 minutes. If the server is out of space, or has given the turn to another machine, the backup stops at once.
 5. The vault checks each piece against its hash, writes it to disk, and only then gives it its name.
-6. The agent asks the vault to **finish**. The vault confirms that the backup is there and is new, and removes the marker. Only now does the agent report success.
+6. The agent asks the vault to **finish** and names every part of the backup. The vault confirms that all of them are there and are new, writes the backup in the registry, and removes the marker. Only now does the agent report success.
 
 ## Decisions
 
@@ -20,6 +20,10 @@
 **Creating an app is claimed.** Two machines that create the same app at once would each write a key, and the repository could then not be opened. The first one gets 15 minutes to finish. The other one is refused.
 
 **One vault per folder.** The vault locks its folder while it runs, and passes the lock on to every restic it starts. A second vault would remove the uploads of the first, and after a sudden stop a new one waits until the restic of the old one has ended.
+
+**The registry decides what is a backup.** `state/<app>.json` lists the confirmed backups, and `list` and `restore` read only from it. A snapshot whose run was cut short is in the repository, but it is not a backup. A backup is added with all its parts at once or not at all, and a machine that did not hear the answer can ask again, also after a restart of the vault. The registry keeps the request of the machine as it was signed.
+
+**A damaged or missing registry stops the vault.** Starting with an empty one would look as if there were no backups. The same goes for an app whose folder is not there. If the whole disk is not mounted, the vault starts, and answers that the app is not set up, never that there are no backups. When the disk is mounted later, the vault notices and stops, so that its supervisor starts it again with the right data.
 
 **The vault repairs the index after an interruption.** Restic saves its index every few minutes. When it is killed, the data of the last minutes is on the server, but restic does not know. In our measurements a backup killed at 10, 50 and 90% sent 2.9 GB for 1.5 GB of data. With the repair it sent 1.5 GB.
 

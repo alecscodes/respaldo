@@ -6,9 +6,10 @@ use crate::{
     restic::{Space, Stop, command, space, spawn, wait},
 };
 use anyhow::{Context, Result, bail, ensure};
-use respaldo_protocol::{say, warn};
+use respaldo_protocol::{Backup, Finish, say, valid_label, valid_name, warn};
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     fs::{File, TryLockError},
     path::Path,
     process::{ExitCode, Stdio},
@@ -52,14 +53,11 @@ pub async fn init(config: &Config, name: &str) -> Result<ExitCode> {
 
 pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -> Result<ExitCode> {
     let app = config.app(name)?;
-    ensure!(
-        !label.is_some_and(|l| l.is_empty() || l.contains([',', '\n'])),
-        "a label cannot be empty or contain commas"
-    );
+    ensure!(label.is_none_or(valid_label), "a label has 1 to 100 characters, without commas and line breaks");
     let _lock = lock(config, name)?;
     let space = space(config)?;
     let link = Link::new(config)?;
-    link.begin(name).await?;
+    let number = link.begin(name).await?;
 
     let (socket, mut stop) = (Socket::open(link.clone(), &config.state)?, Stop::listen()?);
     let mut command = command(config, app, &socket, name)?;
@@ -90,17 +88,21 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
     let code = status.code();
     ensure!(matches!(code, Some(0 | INCOMPLETE)), "the backup of {name} failed ({status})");
     let summary = summary.context("restic did not say which backup it made")?;
-    // Until the server confirms that the backup is there, it does not count.
+    let warnings = code == Some(INCOMPLETE);
+    let finish = Finish {
+        number,
+        parts: BTreeMap::from([("files".into(), summary.snapshot_id)]),
+        label: label.map(String::from),
+        warnings,
+    };
     tokio::select! {
-        confirmed = link.finish(name, &summary.snapshot_id) => confirmed?,
+        confirmed = link.finish(name, &finish) => confirmed?,
         () = stop.requested() => bail!("stopped before the server confirmed the backup"),
     }
-
-    let warnings = code == Some(INCOMPLETE);
     if json {
         let result = serde_json::json!({
             "app": name,
-            "backup": summary.snapshot_id,
+            "backup": number,
             "warnings": warnings,
             "files_new": summary.files_new,
             "files_changed": summary.files_changed,
@@ -111,58 +113,69 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
         say(result);
     } else {
         say(format!(
-            "{name}: {} in {:.0} s. {} new, {} changed, {} sent of {}. Backup {}",
+            "{name}: {} in {:.0} s. {} new, {} changed, {} sent of {}. Backup {number}",
             if warnings { "done, but some files could not be read," } else { "done" },
             summary.total_duration,
             summary.files_new,
             summary.files_changed,
             size(summary.data_added_packed),
             size(summary.total_bytes_processed),
-            &summary.snapshot_id[..8.min(summary.snapshot_id.len())],
         ));
     }
     Ok(if warnings { ExitCode::from(INCOMPLETE as u8) } else { ExitCode::SUCCESS })
 }
 
-#[derive(Deserialize)]
-struct Snapshot {
-    short_id: String,
-    time: String,
-    #[serde(default)]
-    tags: Vec<String>,
+/// What the machine said about a backup when it was complete.
+fn details(backup: &Backup) -> Result<Finish> {
+    // The name of the machine is checked because it is printed, and the number because only this one is signed.
+    Finish::parse(&backup.proof.body)
+        .filter(|finish| finish.number == backup.number && valid_name(&backup.machine))
+        .with_context(|| format!("the server sent damaged details of backup {}", backup.number))
 }
 
 pub async fn list(config: &Config, name: &str, json: bool) -> Result<ExitCode> {
-    let app = config.app(name)?;
-    let socket = Socket::open(Link::new(config)?, &config.state)?;
-    let output = command(config, app, &socket, name)?
-        .args(["snapshots", "--json", "--no-lock"])
-        .args(space(config)?.options())
-        .stderr(Stdio::inherit())
-        .output()
-        .await
-        .context("cannot run restic")?;
-    ensure!(output.status.success(), "cannot list the backups of {name}");
+    config.app(name)?;
+    let backups = Link::new(config)?.backups(name).await?;
+    let mut rows = vec![];
+    for backup in &backups {
+        let Finish { label, warnings, .. } = details(backup)?;
+        if json {
+            rows.push(serde_json::json!({
+                "backup": backup.number,
+                "time": backup.time_ms / 1000,
+                "machine": backup.machine,
+                "label": label,
+                "warnings": warnings,
+            }));
+        } else {
+            let warnings = if warnings { "  (some files could not be read)" } else { "" };
+            let (number, time) = (backup.number, local_time(backup.time_ms));
+            println!("{number:>5}  {time}  {}  {}{warnings}", backup.machine, label.unwrap_or_default());
+        }
+    }
     if json {
-        println!("{}", String::from_utf8_lossy(&output.stdout).trim());
-        return Ok(ExitCode::SUCCESS);
-    }
-    let snapshots: Vec<Snapshot> = serde_json::from_slice(&output.stdout)?;
-    if snapshots.is_empty() {
+        println!("{}", serde_json::Value::Array(rows));
+    } else if backups.is_empty() {
         println!("{name} has no backups yet");
-    }
-    for s in snapshots {
-        println!("{}  {}  {}", s.short_id, s.time.get(..16).unwrap_or(&s.time).replace('T', " "), s.tags.join(", "));
     }
     Ok(ExitCode::SUCCESS)
 }
 
-pub async fn restore(config: &Config, name: &str, backup: &str, target: &Path, only: &[String]) -> Result<ExitCode> {
+pub async fn restore(
+    config: &Config,
+    name: &str,
+    number: Option<u64>,
+    target: &Path,
+    only: &[String],
+) -> Result<ExitCode> {
     let app = config.app(name)?;
-    ensure!(
-        backup == "latest" || (8..=64).contains(&backup.len()) && backup.bytes().all(|b| b.is_ascii_hexdigit()),
-        "{backup:?} is not a backup ID"
-    );
+    let link = Link::new(config)?;
+    let backups = link.backups(name).await?;
+    let backup = match number {
+        None => backups.last().with_context(|| format!("{name} has no backups yet"))?,
+        Some(n) => backups.iter().find(|b| b.number == n).with_context(|| format!("{name} has no backup {n}"))?,
+    };
+    let snapshot = details(backup)?.parts.remove("files").context("this backup has no files")?;
     let target = std::path::absolute(target)?;
     if target.exists() {
         let mut entries = target.read_dir().with_context(|| format!("cannot open {}", target.display()))?;
@@ -170,14 +183,26 @@ pub async fn restore(config: &Config, name: &str, backup: &str, target: &Path, o
     } else {
         private_dir(&target)?; // a backup can hold passwords
     }
-    let link = Link::new(config)?;
-    let (socket, mut stop) = (Socket::open(link.clone(), &config.state)?, Stop::listen()?);
+    let (socket, mut stop) = (Socket::open(link, &config.state)?, Stop::listen()?);
     let mut command = command(config, app, &socket, name)?;
     command.args(["restore", "--no-lock"]).args(space(config)?.options()).arg("--target").arg(&target);
-    command.args(only.iter().map(|o| format!("--include={o}"))).arg("--").arg(backup);
+    command.args(only.iter().map(|o| format!("--include={o}"))).arg("--").arg(snapshot);
     ensure!(wait(&mut spawn(&mut command)?, &mut stop).await?.success(), "the restore did not finish");
-    say(format!("Restored into {}", target.display()));
+    say(format!("Restored backup {} of {} into {}", backup.number, local_time(backup.time_ms), target.display()));
     Ok(ExitCode::SUCCESS)
+}
+
+/// In the time zone of this machine.
+fn local_time(time_ms: u64) -> String {
+    let seconds = (time_ms / 1000) as _;
+    // SAFETY: `tm` is plain numbers, and both pointers are valid for the whole call.
+    let time = unsafe {
+        let mut time = std::mem::zeroed();
+        libc::localtime_r(&seconds, &mut time);
+        time
+    };
+    let libc::tm { tm_year, tm_mon, tm_mday, tm_hour, tm_min, .. } = time;
+    format!("{}-{:02}-{tm_mday:02} {tm_hour:02}:{tm_min:02}", tm_year + 1900, tm_mon + 1)
 }
 
 fn size(bytes: u64) -> String {
