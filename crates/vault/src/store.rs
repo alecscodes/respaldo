@@ -1,6 +1,6 @@
 //! Files on disk: written once, checked against their hash, never replaced.
 
-use crate::{Res, Vault, deny, io};
+use crate::{Res, Vault, deny, io, space};
 use axum::{
     body::Body,
     http::{StatusCode, header},
@@ -40,13 +40,13 @@ impl Uploads {
 
 pub async fn write(vault: &Vault, path: &Path, want: &str, body: Body) -> Res<Response> {
     let temporary = vault.uploads.folder.join(vault.uploads.next.fetch_add(1, Ordering::Relaxed).to_string());
-    let result = receive(&temporary, path, want, body).await;
+    let result = receive(vault, &temporary, path, want, body).await;
     let _ = fs::remove_file(&temporary).await;
     result.map(|()| StatusCode::OK.into_response())
 }
 
 /// The final name appears only after the content is complete, correct and on disk.
-async fn receive(temporary: &Path, path: &Path, want: &str, body: Body) -> Res<()> {
+async fn receive(vault: &Vault, temporary: &Path, path: &Path, want: &str, body: Body) -> Res<()> {
     let mut file = fs::File::create(temporary).await.map_err(io)?;
     let (mut hash, mut size, mut stream) = (Sha256::new(), 0, body.into_data_stream());
     while let Some(chunk) = stream.next().await {
@@ -55,6 +55,7 @@ async fn receive(temporary: &Path, path: &Path, want: &str, body: Body) -> Res<(
         if size > MAX_BODY {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "too large"));
         }
+        space::require_reserve(vault)?;
         hash.update(&chunk);
         file.write_all(&chunk).await.map_err(io)?;
     }
@@ -153,26 +154,33 @@ fn parse_range(range: &str, len: u64) -> Option<(u64, u64)> {
     (start <= end).then_some((start, end))
 }
 
-pub async fn list(folder: PathBuf) -> Res<Response> {
-    let walk = move || -> std::io::Result<Vec<serde_json::Value>> {
-        let (mut files, mut folders) = (vec![], vec![folder]);
-        while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(folder)? {
-                let entry = entry?;
-                let meta = entry.metadata()?;
-                if meta.is_dir() {
-                    folders.push(entry.path());
-                } else {
-                    files.push(serde_json::json!({ "name": entry.file_name().to_string_lossy(), "size": meta.len() }));
-                }
+/// All files below a folder: name and size. Restic may remove its locks at the same time.
+pub fn walk(folder: PathBuf) -> std::io::Result<Vec<(String, u64)>> {
+    let (mut files, mut folders) = (vec![], vec![folder]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let meta = match entry.metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                meta => meta?,
+            };
+            if meta.is_dir() {
+                folders.push(entry.path());
+            } else {
+                files.push((entry.file_name().to_string_lossy().into_owned(), meta.len()));
             }
         }
-        Ok(files)
-    };
-    let files = tokio::task::spawn_blocking(walk).await.map_err(|e| io(e.into()))?.map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "not found"),
-        _ => io(e),
-    })?;
+    }
+    Ok(files)
+}
+
+pub async fn list(folder: PathBuf) -> Res<Response> {
+    let files =
+        tokio::task::spawn_blocking(|| walk(folder)).await.map_err(|e| io(e.into()))?.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "not found"),
+            _ => io(e),
+        })?;
+    let files: Vec<_> = files.iter().map(|(name, size)| serde_json::json!({ "name": name, "size": size })).collect();
     let body = serde_json::Value::Array(files).to_string();
     Ok(([(header::CONTENT_TYPE, "application/vnd.x.restic.rest.v2")], body).into_response())
 }

@@ -4,13 +4,9 @@ use crate::{
     config::{App, Config, private_dir},
     link::Socket,
 };
-use anyhow::{Context, Result, ensure};
-use std::{
-    ffi::CString,
-    os::unix::ffi::OsStrExt,
-    path::Path,
-    process::{ExitStatus, Stdio},
-};
+use anyhow::{Context, Result};
+use respaldo_protocol::Disk;
+use std::process::{ExitStatus, Stdio};
 use tokio::{
     process::{Child, Command},
     signal::unix::{Signal, SignalKind, signal},
@@ -43,16 +39,8 @@ impl Space {
     }
 }
 
-fn free_bytes(path: &Path) -> Result<u64> {
-    let path = CString::new(path.as_os_str().as_bytes())?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    ensure!(unsafe { libc::statvfs(path.as_ptr(), &mut stat) } == 0, std::io::Error::last_os_error());
-    #[allow(clippy::unnecessary_cast)] // the types differ between systems
-    Ok(stat.f_bavail as u64 * stat.f_frsize as u64)
-}
-
 pub fn space(config: &Config) -> Result<Space> {
-    let free = free_bytes(&config.state)?;
+    let free = Disk::of(&config.state)?.free;
     Space::from_free(free).with_context(|| {
         let folder = config.state.display();
         format!(

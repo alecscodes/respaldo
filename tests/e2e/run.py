@@ -68,7 +68,7 @@ class Bench:
             raise SystemExit(f'[{self.name}] FAIL {args}: exit code {p.returncode}\n{p.out[-1500:]}{p.err[-1500:]}')
         return p
 
-    def setup(self, apps=(('m1', 'site'), ('m2', 'shop')), exclude=(), init=True, retention=None):
+    def setup(self, apps=(('m1', 'site'), ('m2', 'shop')), exclude=(), init=True, **options):
         machines, names = {}, {app for _, app in apps}
         for machine in dict(apps):
             folder = f'{self.home}/{machine}'
@@ -88,7 +88,7 @@ class Bench:
         with open(self.dir + '/password', 'w') as f:
             f.write('test')
         with open(self.dir + '/vault.json', 'w') as f:
-            json.dump({'machines': machines, 'apps': {a: {'password_file': self.dir + '/password'} for a in names}, **({'retention': retention} if retention else {})}, f)
+            json.dump({'machines': machines, 'apps': {a: {'password_file': self.dir + '/password'} for a in names}, 'reserve_mb': 0, **options}, f)
         self.start_vault()
         if init:
             self.run('init', 'site')
@@ -554,6 +554,61 @@ exit $code
     b.check(os.path.getsize(b.home + '/back4' + big) == 10 * MB, 'the others can still be restored')
 
 
+def space(b):
+    """A limit for the backups, and a disk that fills up."""
+    b.small_disk(b.srv, 600)
+    big, state = b.home + '/data/big.bin', b.srv + '/state/site.json'
+    blob(big, 20, 0), b.setup(limit_mb=70, reserve_mb=100, retention={'daily': 1, 'weekly': 0, 'monthly': 0})
+    now = lambda n: (blob(big, 20, n), json.loads(b.run('now', 'site', '--json').out))[1]['notice'] or ''
+    held = lambda: [x['backup'] for x in b.backups()]
+    log = lambda: open(b.dir + '/vault.log').read()
+
+    b.check([now(n) for n in range(1, 3)] == ['', ''], 'two backups fit under the limit')
+    b.check('over 80% of their limit' in now(3), 'at 80% the backup warns')
+    b.wait(lambda: 'over 80% of their limit' in log(), 'and so does the server')
+    b.check('The server deletes what it can' in now(4), 'a backup says that it went over the limit')
+    b.wait(lambda: held() == [2, 3, 4] and b.stored() < 61 * MB, 'to make room, a backup that is not needed does not wait in the trash')
+    big_backup = lambda n: (blob(big, 60, n), json.loads(b.run('now', 'site', '--json').out))[1]
+    big_backup(5), b.wait(lambda: 'choose what to delete' in log(), 'when that is not enough, the owner has to decide')
+    b.check('choose what to delete' in (big_backup(6)['notice'] or ''), 'and backups go on, with a warning')
+    b.wait(lambda: held() == [4, 5, 6], 'the last 3 good ones stay, also above the limit')
+    report = json.loads(sh('curl', '-s', '--unix-socket', b.srv + '/admin/socket', 'http://vault/site/space'))
+    frees = {x['backup']: x['frees'] // MB for x in report['backups']}
+    b.check(frees == {4: 20, 5: 60, 6: 60} and report['backups'][-1]['backup'] == 4 and report['space']['used'] > 140 * MB, f'the server says what each backup frees, the most first: {frees} MB')
+
+    cleaned = log().count('choose what to delete')
+    b.admin('site/5/delete', 409), b.admin('site/5/trash')
+    b.wait(lambda: log().count('choose what to delete') > cleaned, 'the server cleans up')
+    b.check(held() == [4, 5, 6] and b.stored() > 140 * MB, 'what the owner puts in the trash stays there, even when there is no space')
+    b.admin('site/5/delete'), b.admin('site/6/trash'), b.admin('site/6/delete')
+    b.wait(lambda: held() == [4] and b.stored() < 21 * MB, 'until the owner deletes it')
+    b.wait(lambda: 'there is enough space again' in log(), 'and then the server says that all is well')
+
+    blob(big, 200, 8)
+    p = b.agent('now', 'site')
+    b.wait_stored(90 * MB, p), p.kill(), p.wait()
+    for kind in ('index', 'snapshots', 'data'):
+        junk = ('junk for ' + kind).encode()
+        b.check(b.ask('POST', f'/site/{kind}/{hashlib.sha256(junk).hexdigest()}', junk) == 200, f'a machine leaves junk in {kind}')
+    b.kill_vault()
+    b.check(b.stored() > 80 * MB and len(os.listdir(b.srv + '/apps/site/snapshots')) == 2, 'its backup is cut short, and what it sent is over the limit')
+    os.remove(b.srv + '/state/site.run'), b.start_vault()  # as if the machine was silent for 15 minutes
+    b.wait(lambda: b.stored() < 21 * MB, 'the vault deletes what belongs to no backup, also when restic stumbles over the junk')
+    b.run('restore', 'site', '4', '--target', b.home + '/back')
+    b.check(os.path.getsize(b.home + '/back' + big) == 20 * MB, 'and the good backup is whole')
+
+    leave_free(b.srv, 140), blob(big, 100, 7)
+    r = b.run('now', 'site', code=1)
+    b.check('takes no new backups' in r.err and shutil.disk_usage(b.srv).free > 80 * MB, 'a backup stops before it uses the space that the server needs for itself')
+    os.remove(b.srv + '/filler'), leave_free(b.srv, 90)
+    b.check('takes no new backups' in b.run('now', 'site', code=1).err and b.ask('POST', '/site/run/begin') == 507, 'the next one is refused at the beginning')
+    b.check(b.ask('POST', '/site/index/' + hashlib.sha256(b'x').hexdigest(), b'x') == 507, 'nothing else can fill the space that the server needs')
+    b.kill_vault(), b.start_vault()
+    b.wait(lambda: 'the disk of the server is full' in log(), 'and the owner is told')
+    os.remove(b.srv + '/filler'), b.run('now', 'site')
+    b.check(held()[0] == 4 and len(held()) == 2, 'with more space it works again')
+
+
 def full_disk(b):
     """Almost no free space, 1 GB of memory, no root."""
     data = 1500
@@ -694,7 +749,7 @@ def rules(b):
     b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, retention, full_disk, full_server, slow_connection, restore, rules)}
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, retention, space, full_disk, full_server, slow_connection, restore, rules)}
 
 
 def main():

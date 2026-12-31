@@ -5,8 +5,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    ffi::CString,
     fmt::Display,
     io::Write,
+    os::unix::ffi::OsStrExt,
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -143,6 +146,42 @@ impl Backup {
     }
 }
 
+/// The disk that holds a folder, in bytes.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Disk {
+    /// What this user may still use.
+    pub free: u64,
+    /// All that this user could use, so without what the system keeps for itself. `df` counts the same way.
+    pub total: u64,
+}
+
+impl Disk {
+    pub fn of(path: &Path) -> std::io::Result<Self> {
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: `statvfs` is plain numbers, and both pointers are valid for the whole call.
+        let (result, stat) = unsafe {
+            let mut stat: libc::statvfs = std::mem::zeroed();
+            (libc::statvfs(path.as_ptr(), &mut stat), stat)
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        #[allow(clippy::unnecessary_cast)] // the types differ between systems
+        let [free, used, block] = [stat.f_bavail as u64, (stat.f_blocks - stat.f_bfree) as u64, stat.f_frsize as u64];
+        Ok(Self { free: free * block, total: (used + free) * block })
+    }
+}
+
+/// For people, such as "1.5 GB".
+pub fn size(bytes: u64) -> String {
+    let (mut value, mut unit) = (bytes as f64, 0);
+    while value >= 1024.0 && unit < 4 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.*} {}", usize::from(unit > 0 && value < 100.0), ["B", "KB", "MB", "GB", "TB"][unit])
+}
+
 /// Like `println!`, which panics when the disk is full or the terminal is gone. A backup that is done must
 /// not be reported as failed because of that.
 pub fn say(text: impl Display) {
@@ -272,5 +311,14 @@ mod tests {
         ] {
             assert_eq!(parse(parts, rest), None, "{parts} {rest}");
         }
+    }
+
+    #[test]
+    fn sizes_are_readable() {
+        assert_eq!(size(0), "0 B");
+        assert_eq!(size(1023), "1023 B");
+        assert_eq!(size(1536), "1.5 KB");
+        assert_eq!(size(214 << 20), "214 MB");
+        assert_eq!(size(3 << 30), "3.0 GB");
     }
 }

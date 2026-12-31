@@ -2,11 +2,11 @@
 
 use crate::{
     config::{Config, private_dir},
-    link::{Link, Socket},
+    link::{Confirmed, Link, Socket},
     restic::{Space, Stop, command, space, spawn, wait},
 };
 use anyhow::{Context, Result, bail, ensure};
-use respaldo_protocol::{Backup, Finish, say, valid_label, valid_name, warn};
+use respaldo_protocol::{Backup, Finish, say, size, valid_label, valid_name, warn};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -95,15 +95,16 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
         label: label.map(String::from),
         warnings,
     };
-    tokio::select! {
+    let Confirmed { notice } = tokio::select! {
         confirmed = link.finish(name, &finish) => confirmed?,
         () = stop.requested() => bail!("stopped before the server confirmed the backup"),
-    }
+    };
     if json {
         let result = serde_json::json!({
             "app": name,
             "backup": number,
             "warnings": warnings,
+            "notice": notice,
             "files_new": summary.files_new,
             "files_changed": summary.files_changed,
             "bytes_sent": summary.data_added_packed,
@@ -121,6 +122,9 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
             size(summary.data_added_packed),
             size(summary.total_bytes_processed),
         ));
+    }
+    if let Some(notice) = notice {
+        warn(format!("respaldo: {notice}"));
     }
     Ok(if warnings { ExitCode::from(INCOMPLETE as u8) } else { ExitCode::SUCCESS })
 }
@@ -244,27 +248,4 @@ fn local_time(time_ms: u64) -> String {
     };
     let libc::tm { tm_year, tm_mon, tm_mday, tm_hour, tm_min, .. } = time;
     format!("{}-{:02}-{tm_mday:02} {tm_hour:02}:{tm_min:02}", tm_year + 1900, tm_mon + 1)
-}
-
-fn size(bytes: u64) -> String {
-    let (mut value, mut unit) = (bytes as f64, 0);
-    while value >= 1024.0 && unit < 4 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.*} {}", usize::from(unit > 0 && value < 100.0), ["B", "KB", "MB", "GB", "TB"][unit])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::size;
-
-    #[test]
-    fn sizes_are_readable() {
-        assert_eq!(size(0), "0 B");
-        assert_eq!(size(1023), "1023 B");
-        assert_eq!(size(1536), "1.5 KB");
-        assert_eq!(size(214 << 20), "214 MB");
-        assert_eq!(size(3 << 30), "3.0 GB");
-    }
 }

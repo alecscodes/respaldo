@@ -5,7 +5,7 @@
 //! is not in the index yet. The vault then runs `restic unlock` and `restic repair index`, so that
 //! nothing is sent twice.
 
-use crate::{Fail, Res, Vault, auth::Caller, deny, io, registry::Book, store};
+use crate::{Fail, Res, Vault, auth::Caller, deny, io, registry::Book, space, store};
 use anyhow::Context;
 use axum::{
     body::{Body, to_bytes},
@@ -211,12 +211,14 @@ impl Runs {
         Ok(())
     }
 
-    /// Closes an app to all machines, if none of them is using it. [`Self::clear`] opens it again.
-    pub fn close(&self, app: &str) -> bool {
+    /// Closes an app to all machines, if none of them is using it. [`Self::clear`] opens it again. When
+    /// space is needed, what a silent machine has sent does not wait for its next backup.
+    pub fn close(&self, app: &str, make_room: bool) -> bool {
+        let patience = if make_room { LEASE } else { ABANDONED };
         let mut open = self.open.lock().expect("runs");
         let used = open.get(app).is_some_and(|run| match run.phase {
             Phase::Preparing | Phase::Closed => true,
-            Phase::Ready | Phase::Open => run.last_seen.elapsed() < ABANDONED,
+            Phase::Ready | Phase::Open => run.last_seen.elapsed() < patience,
         });
         if used || self.read_until.lock().expect("reads").get(app).is_some_and(|until| *until > Instant::now()) {
             return false;
@@ -244,6 +246,7 @@ pub async fn require_app(vault: &Vault, app: &str) -> Res<()> {
 /// Returns the number of the backup when the machine may start, and nothing while the vault is still tidying up.
 pub async fn begin(vault: &Arc<Vault>, app: &str, Caller { machine, time_ms, .. }: &Caller) -> Res<Option<u64>> {
     require_app(vault, app).await?;
+    space::require_reserve(vault)?;
     let _turn = vault.runs.turn.lock().await;
     vault.runs.in_order(app, machine, *time_ms)?;
     let (next, before) = vault.runs.next(app, machine)?;
@@ -281,10 +284,11 @@ pub async fn begin(vault: &Arc<Vault>, app: &str, Caller { machine, time_ms, .. 
 
 async fn tidy(vault: &Vault, app: &str) -> anyhow::Result<()> {
     restic(vault, app, &["unlock", "--remove-all"]).await?;
-    restic(vault, app, &["repair", "index"]).await
+    restic(vault, app, &["repair", "index"]).await.map(drop)
 }
 
-pub async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<()> {
+/// Returns what restic prints.
+pub async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     let output = Command::new(&vault.restic)
         .arg("--repo")
         .arg(vault.repo(app))
@@ -299,7 +303,7 @@ pub async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<(
         .context("cannot run restic")?;
     let error = String::from_utf8_lossy(&output.stderr);
     anyhow::ensure!(output.status.success(), "restic {} failed: {}", args.join(" "), error.trim());
-    Ok(())
+    Ok(output.stdout)
 }
 
 /// The vault decides that a backup exists, not the machine: every part has to be here, and new.
@@ -442,31 +446,34 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn data_is_only_deleted_while_nobody_uses_it() {
         let runs = Runs::default();
-        assert!(runs.close("site"));
-        assert!(!runs.close("site"));
+        assert!(runs.close("site", false));
+        assert!(!runs.close("site", false));
         assert_eq!(next(&runs, "site", "m1"), Ok(Next::Wait));
         assert_eq!(runs.reading("site", "m1").unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
         assert!(runs.require_open("site", "m1").is_err());
         runs.clear("site");
 
         runs.reading("site", "m1").unwrap(); // a restore
-        assert!(!runs.close("site"));
+        assert!(!runs.close("site", false));
         tokio::time::advance(LEASE).await;
-        assert!(runs.close("site"));
+        assert!(runs.close("site", false));
         runs.clear("site");
 
         runs.set("site", "m1", Phase::Open);
         runs.reading("site", "m1").unwrap(); // part of its backup
-        assert!(!runs.close("site"));
+        assert!(!runs.close("site", false));
         runs.clear("site");
-        assert!(runs.close("site"));
+        assert!(runs.close("site", false));
         runs.clear("site");
 
         runs.set("site", "m1", Phase::Open); // and it never comes back
+        assert!(!runs.close("site", true));
         tokio::time::advance(LEASE).await;
-        assert!(!runs.close("site"));
+        assert!(!runs.close("site", false));
+        assert!(runs.close("site", true));
+        runs.set("site", "m1", Phase::Open);
         tokio::time::advance(ABANDONED).await;
-        assert!(runs.close("site"));
+        assert!(runs.close("site", false));
     }
 
     #[tokio::test(start_paused = true)]
@@ -475,8 +482,8 @@ mod tests {
         runs.set("site", "m1", Phase::Open);
         tokio::time::advance(ABANDONED).await;
         runs.reading("site", "m1").unwrap();
-        assert!(!runs.close("site"));
+        assert!(!runs.close("site", true));
         tokio::time::advance(LEASE).await;
-        assert!(runs.close("site"));
+        assert!(runs.close("site", true));
     }
 }

@@ -27,7 +27,22 @@
 
 **Old backups are thinned out by the vault alone.** By default the last backup of each of the last 7 days, 4 weeks and 6 months that have one stays (`retention` in the configuration, for all apps or for one). Days, weeks and months are in UTC. The last 3 backups without warnings, the newest one and those marked Keep always stay. Each machine that uses an app has its own history. The rule compares backups with each other and never with the current time, so a wrong clock or a machine that was off for a year cannot make good backups look old.
 
-**Nothing is deleted at once.** A backup that is no longer needed goes to the trash and can still be restored for 7 days. The days are counted while the vault runs, not by the date. If the policy changes, or the owner deletes others, what is needed again comes out of the trash. Then the vault forgets its snapshots and removes the data that no other backup needs. A snapshot that belongs to no backup waits the same 7 days, because the next backup can use its data. Deleting waits until no machine has an open run or has read anything for 15 minutes, and machines wait while it goes on. It is written down first, so after a sudden stop it starts again.
+**Nothing is deleted at once.** A backup that is no longer needed goes to the trash and can still be restored for 7 days. The days are counted while the vault runs, not by the date. If the policy changes, or the owner deletes others, what is needed again comes out of the trash. Then the vault forgets its snapshots and removes the data that no other backup needs. A snapshot that belongs to no backup waits the same 7 days, because the next backup can use its data. Deleting waits until no machine has an open run or has read anything for 15 minutes, and machines wait while it goes on. It is written down first, so after a sudden stop it starts again. If a machine has sent something that restic cannot read, the snapshots that belong to no backup go at once, and the index is made again from the data.
+
+**When space runs out, the owner decides.** The vault cleans up after every backup and every hour. An app can have a limit (`limit_mb` in the configuration, for all apps or for one), and the vault keeps a part of the disk for itself (`reserve_mb`, by default 5% of it and at most 5 GB), because deleting needs some space too.
+
+| State | What happens |
+|---|---|
+| 80% or 90% of the limit or of the disk | A warning in the log of the vault, and in the output of every backup |
+| Over the limit, or in the reserve | What retention put in the trash is deleted at once, and what a backup that was cut short has sent, once its machine is silent for 15 minutes. What the owner put there still waits its 7 days |
+| Still over the limit | An alarm every hour and in every backup, until the owner raises the limit or deletes something. **New backups go on**, because a missing backup is worse than a limit that was passed |
+| Still in the reserve | The same alarm, and new backups are refused at once |
+
+The vault never deletes by itself what retention or Keep protects. It shows what deleting each backup would free, the most first. Backups share data, so that is less than what is in them:
+
+```bash
+curl --unix-socket <data>/admin/socket http://vault/site/space
+```
 
 **Machines may protect, only the owner may delete.** A machine can mark a backup Keep. Removing Keep and using the trash is for the owner of the server, through a private socket until there is a panel:
 
@@ -35,7 +50,7 @@
 curl -X POST --unix-socket <data>/admin/socket http://vault/site/12/trash
 ```
 
-The actions are `keep`, `unkeep`, `trash` and `untrash`. What comes back from the trash is marked Keep, because the policy would move it there again.
+The actions are `keep`, `unkeep`, `trash`, `untrash` and `delete`, which empties the trash of that one backup now instead of after 7 days. What comes back from the trash is marked Keep, because the policy would move it there again.
 
 **A damaged or missing registry stops the vault.** Starting with an empty one would look as if there were no backups. The same goes for an app whose folder is not there. If the whole disk is not mounted, the vault starts, and answers that the app is not set up, never that there are no backups. When the disk is mounted later, the vault notices and stops, so that its supervisor starts it again with the right data.
 
