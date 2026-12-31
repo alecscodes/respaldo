@@ -81,6 +81,41 @@ pub struct Runs {
     newest: Mutex<HashMap<(String, String), u64>>,
     /// Until when somebody may be reading. Deleting data would break a restore.
     read_until: Mutex<HashMap<String, Instant>>,
+    /// How many times the vault itself is reading an app now.
+    readers: Mutex<HashMap<String, usize>>,
+}
+
+/// While this exists, no data of the app is deleted. Restic then needs no lock of its own, which would stop a
+/// backup or could be removed by the next one.
+pub struct Reading(Arc<Vault>, String);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        *self.0.runs.readers.lock().expect("readers").entry(self.1.clone()).or_default() -= 1;
+    }
+}
+
+impl Vault {
+    /// Before the vault itself reads an app.
+    pub fn read(self: &Arc<Self>, app: &str) -> Res<Reading> {
+        let open = self.runs.open.lock().expect("runs");
+        if open.get(app).is_some_and(|run| run.phase == Phase::Closed) {
+            return Err(DELETING);
+        }
+        *self.runs.readers.lock().expect("readers").entry(app.into()).or_default() += 1;
+        Ok(Reading(self.clone(), app.into()))
+    }
+
+    /// The same, but it waits while something is being deleted. That is often over in a moment.
+    pub async fn read_soon(self: &Arc<Self>, app: &str, patience: Duration) -> Res<Reading> {
+        let since = Instant::now();
+        loop {
+            match self.read(app) {
+                Err(_) if since.elapsed() < patience => tokio::time::sleep(Duration::from_millis(200)).await,
+                done => return done,
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -235,7 +270,11 @@ impl Runs {
             Phase::Preparing | Phase::Closed => true,
             Phase::Ready | Phase::Open => run.last_seen.elapsed() < patience,
         });
-        if used || self.read_until.lock().expect("reads").get(app).is_some_and(|until| *until > Instant::now()) {
+        let reading = self.readers.lock().expect("readers").get(app).is_some_and(|count| *count > 0);
+        if used
+            || reading
+            || self.read_until.lock().expect("reads").get(app).is_some_and(|until| *until > Instant::now())
+        {
             return false;
         }
         open.insert(app.into(), Run { machine: String::new(), last_seen: Instant::now(), phase: Phase::Closed });
@@ -319,15 +358,17 @@ async fn tidy(vault: &Vault, app: &str) -> anyhow::Result<()> {
 }
 
 /// Returns what restic prints.
+/// Restic on the repository of an app.
+pub fn command(vault: &Vault, app: &str) -> anyhow::Result<std::process::Command> {
+    let mut command = std::process::Command::new(&vault.restic);
+    command.arg("--repo").arg(vault.repo(app)).arg("--password-file").arg(vault.password_file(app)?).arg("--no-cache");
+    command.stdin(vault.lock.try_clone()?); // empty, and passes the lock on
+    Ok(command)
+}
+
 pub async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
-    let output = Command::new(&vault.restic)
-        .arg("--repo")
-        .arg(vault.repo(app))
-        .arg("--password-file")
-        .arg(vault.password_file(app)?)
-        .arg("--no-cache")
+    let output = Command::from(command(vault, app)?)
         .args(args)
-        .stdin(vault.lock.try_clone()?) // empty, and passes the lock on
         .kill_on_drop(true)
         .output()
         .await

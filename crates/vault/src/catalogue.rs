@@ -1,0 +1,588 @@
+//! Which files are in which backup, so that the panel can show and search them at once. Each app has a small
+//! SQLite database beside the settings, because names of files say a lot. Everything in it comes from the backups,
+//! so it can always be made again.
+
+use crate::{Fail, Res, Vault, registry::Held, runs};
+use anyhow::Context;
+use axum::http::StatusCode;
+use respaldo_protocol::warn;
+use rusqlite::{Connection, ErrorCode, OpenFlags, Row, Transaction, named_params, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    process::Stdio,
+    sync::Arc,
+};
+
+/// A row is one version of a file. The backups of one machine from `first` on have it, until `gone`. A file that
+/// never changes is one row, whatever the number of backups.
+const TABLES: &str = "
+    BEGIN;
+    CREATE TABLE recording (number INTEGER PRIMARY KEY, machine TEXT NOT NULL);
+    CREATE TABLE folder (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
+    CREATE TABLE file (
+        machine TEXT NOT NULL, part TEXT NOT NULL, folder INTEGER NOT NULL, name TEXT NOT NULL,
+        kind TEXT NOT NULL, size INTEGER NOT NULL, mode INTEGER NOT NULL, time_ms INTEGER NOT NULL,
+        changed_ms INTEGER NOT NULL, first INTEGER NOT NULL, gone INTEGER
+    );
+    CREATE INDEX place ON file (folder, name);
+    PRAGMA user_version = 1;
+    COMMIT;
+";
+/// The version in the backup that is asked for.
+const IN: &str = "machine = :machine AND first <= :number AND (gone IS NULL OR gone > :number)";
+/// How many rows are sent at once.
+pub const PAGE: usize = 1000;
+
+/// A line of `restic ls`.
+#[derive(Deserialize)]
+struct Node {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    size: i64,
+    #[serde(default)]
+    mode: i64,
+    #[serde(default)]
+    mtime: String,
+    #[serde(default)]
+    ctime: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Entry {
+    pub part: String,
+    pub folder: String,
+    pub name: String,
+    /// `dir`, `file`, `symlink` or something special.
+    pub kind: String,
+    pub size: u64,
+    pub mode: u32,
+    pub time_ms: i64,
+    /// The first and the last backup that have this version and are still there.
+    pub first: u64,
+    pub last: u64,
+}
+
+impl Entry {
+    const COLUMNS: &str = "part, (SELECT path FROM folder WHERE id = folder), name, kind, size, mode, time_ms,
+        (SELECT min(number) FROM recording r WHERE r.machine = file.machine AND number >= first
+            AND (gone IS NULL OR number < gone)),
+        (SELECT max(number) FROM recording r WHERE r.machine = file.machine AND number >= first
+            AND (gone IS NULL OR number < gone))";
+
+    fn read(row: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            part: row.get(0)?,
+            folder: row.get(1)?,
+            name: row.get(2)?,
+            kind: row.get(3)?,
+            size: row.get(4)?,
+            mode: row.get(5)?,
+            time_ms: row.get(6)?,
+            first: row.get(7)?,
+            last: row.get(8)?,
+        })
+    }
+}
+
+/// A file that a search found.
+#[derive(Serialize)]
+pub struct Found {
+    machine: String,
+    /// How many versions there are.
+    versions: u64,
+    #[serde(flatten)]
+    newest: Entry,
+}
+
+/// How a file differs between two backups.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Change {
+    part: String,
+    folder: String,
+    name: String,
+    /// `added`, `removed` or `changed`.
+    change: String,
+    before: Option<u64>,
+    after: Option<u64>,
+}
+
+/// The folder and the name in a path. The top folder is `/`.
+fn split(path: &str) -> (&str, &str) {
+    match path.rsplit_once('/') {
+        Some(("", name)) => ("/", name),
+        Some(both) => both,
+        None => ("/", path),
+    }
+}
+
+pub fn path(vault: &Vault, app: &str) -> PathBuf {
+    vault.settings.path("catalogue".as_ref()).join(app)
+}
+
+fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open(path)?;
+    // Questions are answered while a new backup is written. After a power cut the last one is read again.
+    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+    if !is_made(&db)? {
+        db.execute_batch(TABLES)?;
+    }
+    Ok(db)
+}
+
+fn is_made(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row("PRAGMA user_version", [], |row| Ok(row.get::<_, u32>(0)? > 0))
+}
+
+/// Removes the catalogue of an app. SQLite keeps two more files beside it while it is open.
+pub fn remove(path: &std::path::Path) -> std::io::Result<()> {
+    for end in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(end);
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Reads the backups that are new and forgets those that are gone. Nobody waits for this.
+pub async fn update(vault: &Arc<Vault>, app: &str) {
+    let (Ok(held), Ok(reading)) = (vault.registry.held(app).await, vault.read(app)) else { return };
+    let (work, id) = (vault.clone(), app.to_string());
+    let done = tokio::task::spawn_blocking(move || {
+        let _reading = reading;
+        let path = path(&work, &id);
+        std::fs::create_dir_all(path.parent().expect("a folder"))?;
+        let list = |snapshot: &str| list(&work, &id, snapshot);
+        match catch_up(&path, &held, list) {
+            Err(e) if damaged(&e) => {
+                remove(&path)?;
+                catch_up(&path, &held, list)
+            }
+            done => done,
+        }
+    });
+    if let Err(e) = done.await.expect("the task does not panic") {
+        warn(format!("{app}: cannot list the files of every backup, trying again in an hour: {e:#}"));
+    }
+}
+
+/// Not when the disk is full. Without the list of before nothing could be found until there is space again.
+fn damaged(error: &anyhow::Error) -> bool {
+    let code = error.downcast_ref::<rusqlite::Error>().and_then(|error| error.sqlite_error_code());
+    matches!(code, Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase))
+}
+
+type Nodes = Box<dyn Iterator<Item = anyhow::Result<Node>>>;
+
+/// The files in a snapshot, one after the other, because there can be millions.
+fn list(vault: &Vault, app: &str, snapshot: &str) -> anyhow::Result<Nodes> {
+    let mut command = runs::command(vault, app)?;
+    let mut child = command.args(["ls", "--json", "--no-lock", snapshot]).stdout(Stdio::piped()).spawn()?;
+    let mut lines = BufReader::new(child.stdout.take().context("no output from restic")?).lines();
+    lines.next().context("restic did not list the backup")??; // about the snapshot itself
+    let mut child = Some(child);
+    Ok(Box::new(std::iter::from_fn(move || match lines.next() {
+        Some(line) => Some(line.map_err(Into::into).and_then(|line| Ok(serde_json::from_str(&line)?))),
+        // Without this, half a list would look like a backup in which files are gone.
+        None => match child.take()?.wait() {
+            Ok(status) if status.success() => None,
+            Ok(status) => Some(Err(anyhow::anyhow!("restic ls: {status}"))),
+            Err(e) => Some(Err(e.into())),
+        },
+    })))
+}
+
+fn catch_up(path: &std::path::Path, held: &[Held], list: impl Fn(&str) -> anyhow::Result<Nodes>) -> anyhow::Result<()> {
+    let mut db = open(path)?;
+    let mut known: HashMap<u64, String> = db
+        .prepare("SELECT number, machine FROM recording")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let missing = |known: &HashMap<u64, String>, backup: &&Held| !known.contains_key(&backup.number);
+    let later = |number: u64, machine| known.iter().any(|(known, of)| *known > number && of == machine);
+    if held.iter().filter(|backup| missing(&known, backup)).any(|backup| later(backup.number, &backup.machine)) {
+        // Every backup is compared with the one before it, so this one can only be added by starting again.
+        db.execute_batch("DELETE FROM recording; DELETE FROM file; DELETE FROM folder;")?;
+        known.clear();
+    }
+    // Each backup needs the one before it, but only of the same machine.
+    let mut failed: HashMap<&str, anyhow::Error> = HashMap::new();
+    for backup in held.iter().filter(|backup| missing(&known, backup)) {
+        if failed.contains_key(backup.machine.as_str()) {
+            continue;
+        }
+        let change = db.transaction()?;
+        match add(&change, backup, &list) {
+            Ok(()) => change.commit()?,
+            Err(e) if damaged(&e) => return Err(e),
+            Err(e) => drop(failed.insert(&backup.machine, e.context(format!("backup {}", backup.number)))),
+        }
+    }
+    let gone: Vec<u64> =
+        known.into_keys().filter(|number| held.iter().all(|backup| backup.number != *number)).collect();
+    if !gone.is_empty() {
+        let change = db.transaction()?;
+        for number in gone {
+            change.execute("DELETE FROM recording WHERE number = ?", [number])?;
+        }
+        change.execute_batch(
+            "DELETE FROM file WHERE NOT EXISTS (SELECT 1 FROM recording r WHERE r.machine = file.machine
+                AND number >= first AND (gone IS NULL OR number < gone));
+             DELETE FROM folder WHERE id NOT IN (SELECT folder FROM file);",
+        )?;
+        change.commit()?;
+    }
+    failed.into_values().next().map_or(Ok(()), Err)
+}
+
+/// Compares a backup with the last one of the same machine, and writes down only what is different.
+fn add(db: &Transaction, backup: &Held, list: impl Fn(&str) -> anyhow::Result<Nodes>) -> anyhow::Result<()> {
+    let Held { number, machine, parts, .. } = backup;
+    db.execute_batch(
+        "CREATE TEMP TABLE now (part, folder INTEGER, name, kind, size, mode, time_ms, changed_ms);
+         CREATE TEMP TABLE same (id INTEGER PRIMARY KEY);",
+    )?;
+    let mut unclear = false;
+    {
+        // SQLite reads the time, because the text is in the time zone of the machine, and that changes in summer.
+        let time = "ifnull(CAST(unixepoch(?, 'subsec') * 1000 AS INTEGER), 0)";
+        let mut insert = db.prepare(&format!("INSERT INTO now VALUES (?, ?, ?, ?, ?, ?, {time}, {time})"))?;
+        let mut new_folder = db.prepare("INSERT INTO folder (path) VALUES (?) ON CONFLICT DO NOTHING")?;
+        let mut find_folder = db.prepare("SELECT id FROM folder WHERE path = ?")?;
+        for (part, snapshot) in parts {
+            let mut last: Option<(String, i64)> = None;
+            for node in list(snapshot)? {
+                let Node { path, kind, size, mode, mtime, ctime } = node?;
+                unclear |= path.contains(char::REPLACEMENT_CHARACTER);
+                let (folder, name) = split(&path);
+                let id = match &last {
+                    Some((path, id)) if path == folder => *id,
+                    _ => {
+                        new_folder.execute([folder])?;
+                        find_folder.query_row([folder], |row| row.get(0))?
+                    }
+                };
+                last = Some((folder.into(), id));
+                // The high bits only repeat the type.
+                insert.execute(params![part, id, name, kind, size, mode & 0o7777, mtime, ctime])?;
+            }
+        }
+    }
+    db.execute_batch("CREATE INDEX temp.now_place ON now (folder, name)")?;
+    if unclear {
+        // Restic writes the same for all bytes that are no text, so two files can have one name here.
+        db.execute_batch(
+            "DELETE FROM now WHERE rowid NOT IN (SELECT min(rowid) FROM now GROUP BY part, folder, name)",
+        )?;
+    }
+    // `changed_ms` finds a file whose time was set back to hide that it is another one.
+    db.execute(
+        "INSERT INTO same SELECT f.rowid FROM file f JOIN now USING (part, folder, name, kind, size, mode, time_ms, changed_ms)
+         WHERE f.machine = ? AND gone IS NULL",
+        [machine],
+    )?;
+    db.execute(
+        "UPDATE file SET gone = ? WHERE machine = ? AND gone IS NULL AND rowid NOT IN same",
+        params![number, machine],
+    )?;
+    db.execute(
+        "INSERT INTO file SELECT ?2, part, folder, name, kind, size, mode, time_ms, changed_ms, ?1, NULL FROM now
+         WHERE NOT EXISTS (SELECT 1 FROM file f WHERE f.machine = ?2 AND f.gone IS NULL AND f.part = now.part
+             AND f.folder = now.folder AND f.name = now.name)",
+        params![number, machine],
+    )?;
+    db.execute("INSERT INTO recording VALUES (?, ?)", params![number, machine])?;
+    db.execute_batch("DROP TABLE now; DROP TABLE same;")?;
+    Ok(())
+}
+
+/// Asks the catalogue on a thread of its own.
+pub async fn ask<T: Send + 'static>(
+    vault: &Vault,
+    app: &str,
+    question: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+) -> Res<T> {
+    const NOTHING: Fail = (
+        StatusCode::NOT_FOUND,
+        "the list of files has nothing about this. After a new backup the list needs a few minutes",
+    );
+    vault.registry.read(app, |_| ()).await?;
+    let path = path(vault, app);
+    let answer = tokio::task::spawn_blocking(move || {
+        if !path.exists() {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let ready = is_made(&db)? && db.query_row("SELECT count(*) > 0 FROM recording", [], |row| row.get(0))?;
+        if ready { question(&db) } else { Err(rusqlite::Error::QueryReturnedNoRows) }
+    });
+    answer.await.expect("the task does not panic").map_err(|e| {
+        // The second one is for a number that is too large for SQLite.
+        if matches!(e, rusqlite::Error::QueryReturnedNoRows | rusqlite::Error::ToSqlConversionFailure(_)) {
+            return NOTHING;
+        }
+        warn(format!("{app}: cannot read the list of files: {e}"));
+        (StatusCode::INTERNAL_SERVER_ERROR, "the list of files cannot be read")
+    })
+}
+
+fn machine_of(db: &Connection, number: u64) -> rusqlite::Result<String> {
+    db.query_row("SELECT machine FROM recording WHERE number = ?", [number], |row| row.get(0))
+}
+
+/// What is directly in a folder. Folders first. One that is in several parts of the backup is shown once.
+pub fn folder(
+    db: &Connection,
+    number: u64,
+    part: Option<&str>,
+    path: &str,
+    skip: usize,
+) -> rusqlite::Result<Vec<Entry>> {
+    let machine = machine_of(db, number)?;
+    let query = format!(
+        "SELECT {} FROM file WHERE folder = (SELECT id FROM folder WHERE path = :path)
+             AND ifnull(part = :part, TRUE) AND {IN}
+         GROUP BY name, iif(kind = 'dir', NULL, part) ORDER BY kind <> 'dir', name LIMIT {PAGE} OFFSET :skip",
+        Entry::COLUMNS
+    );
+    let place = named_params! { ":path": path, ":part": part, ":machine": machine, ":number": number, ":skip": skip };
+    db.prepare(&query)?.query_map(place, Entry::read)?.collect()
+}
+
+/// One file or folder of a backup, from each part that has it.
+pub fn entries(db: &Connection, number: u64, part: Option<&str>, path: &str) -> rusqlite::Result<Vec<Entry>> {
+    let (machine, (folder, name)) = (machine_of(db, number)?, split(path));
+    let query = format!(
+        "SELECT {} FROM file WHERE folder = (SELECT id FROM folder WHERE path = :path) AND name = :name
+             AND ifnull(part = :part, TRUE) AND {IN}",
+        Entry::COLUMNS
+    );
+    let place = named_params! { ":path": folder, ":name": name, ":part": part, ":machine": machine, ":number": number };
+    db.prepare(&query)?.query_map(place, Entry::read)?.collect()
+}
+
+/// Searches all backups. With a slash in it, the text is compared with the whole path.
+pub fn find(db: &Connection, text: &str, skip: usize) -> rusqlite::Result<Vec<Found>> {
+    let place = if text.contains('/') { "(SELECT path || '/' || name FROM folder WHERE id = folder)" } else { "name" };
+    let pattern = format!("%{}%", text.replace('\\', r"\\").replace('%', r"\%").replace('_', r"\_"));
+    // SQLite takes the other columns from the row with the largest `first`.
+    let query = format!(
+        "SELECT {}, machine, count(*), max(first) FROM file WHERE {place} LIKE ? ESCAPE '\\'
+         GROUP BY machine, part, folder, name ORDER BY name, folder LIMIT {PAGE} OFFSET ?",
+        Entry::COLUMNS
+    );
+    let found = |row: &Row| Ok(Found { newest: Entry::read(row)?, machine: row.get(9)?, versions: row.get(10)? });
+    db.prepare(&query)?.query_map(params![pattern, skip], found)?.collect()
+}
+
+/// Every version of a file, oldest first.
+pub fn versions(db: &Connection, machine: &str, part: Option<&str>, path: &str) -> rusqlite::Result<Vec<Entry>> {
+    let (folder, name) = split(path);
+    let query = format!(
+        "SELECT {} FROM file WHERE folder = (SELECT id FROM folder WHERE path = ?) AND name = ? AND machine = ?
+             AND ifnull(part = ?, TRUE) ORDER BY first",
+        Entry::COLUMNS
+    );
+    db.prepare(&query)?.query_map(params![folder, name, machine, part], Entry::read)?.collect()
+}
+
+/// What is different between two backups of one machine. A folder only counts when it is new or gone, because its
+/// time changes with everything in it.
+pub fn compare(db: &Connection, before: u64, after: u64, skip: usize) -> rusqlite::Result<Vec<Change>> {
+    let machine = machine_of(db, before)?;
+    if machine != machine_of(db, after)? {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    let has = |number| format!("(first <= {number} AND (gone IS NULL OR gone > {number}))");
+    let size = |number| format!("max(CASE WHEN {} THEN size END)", has(number));
+    let query = format!(
+        "SELECT part, (SELECT path FROM folder WHERE id = folder), name,
+             CASE count(*) WHEN 2 THEN 'changed' ELSE iif(max({new}), 'added', 'removed') END, {}, {}
+         FROM file WHERE machine = ? AND {} <> {new} GROUP BY part, folder, name
+         HAVING count(*) = 1 OR max(kind <> 'dir') ORDER BY 2, name LIMIT {PAGE} OFFSET ?",
+        size(before),
+        size(after),
+        has(before),
+        new = has(after),
+    );
+    let change = |row: &Row| {
+        Ok(Change {
+            part: row.get(0)?,
+            folder: row.get(1)?,
+            name: row.get(2)?,
+            change: row.get(3)?,
+            before: row.get(4)?,
+            after: row.get(5)?,
+        })
+    };
+    db.prepare(&query)?.query_map(params![machine, skip], change)?.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A backup of `machine`, and a line for each file: its path, its size and its time.
+    fn held(number: u64, machine: &str) -> Held {
+        let parts = [("files".to_string(), number.to_string())].into();
+        Held { number, keep: false, trashed: false, machine: machine.into(), parts }
+    }
+
+    fn files(of: &'static [&'static str]) -> anyhow::Result<Nodes> {
+        Ok(Box::new(of.iter().map(|line| {
+            let [path, size, time] = line.split(' ').collect::<Vec<_>>()[..] else { anyhow::bail!("restic failed") };
+            let kind = if size == "dir" { "dir" } else { "file" };
+            Ok(Node {
+                path: path.into(),
+                kind: kind.into(),
+                size: size.parse().unwrap_or(0),
+                mode: 0o100_644,
+                mtime: format!("2026-01-01T{time}"),
+                ctime: String::new(),
+            })
+        })))
+    }
+
+    /// Runs `test` with a catalogue in a folder of its own.
+    fn with_catalogue(name: &str, test: impl FnOnce(&std::path::Path)) {
+        let folder = std::env::temp_dir().join(format!("respaldo-catalogue-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        test(&folder.join("site"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    const HISTORY: [&[&str]; 5] = [
+        &[],
+        &["/www dir 01:00:00Z", "/www/a 1 01:00:00Z", "/www/b 2 01:00:00Z", "/www/c_d 3 01:00:00Z"],
+        // The same moment in another time zone, a changed file, one that is gone and a new one.
+        &["/www dir 02:00:00Z", "/www/a 1 02:00:00+01:00", "/www/b 20 02:00:00Z", "/www/new dir 02:00:00Z"],
+        &["/other 9 01:00:00Z"],
+        &["/www dir 02:00:00Z", "/www/a 1 01:00:00Z", "/www/b 2 01:00:00Z", "/www/new dir 02:00:00Z"],
+    ];
+
+    fn history(snapshot: &str) -> anyhow::Result<Nodes> {
+        files(HISTORY[snapshot.parse::<usize>()?])
+    }
+
+    #[test]
+    fn it_knows_every_version_of_every_file() {
+        with_catalogue("versions", |path| {
+            let all = [held(1, "a.m1"), held(2, "a.m1"), held(3, "a.m2"), held(4, "a.m1")];
+            catch_up(path, &all[..2], history).unwrap();
+            catch_up(path, &all, history).unwrap();
+            let db = open(path).unwrap();
+            let names = |number| {
+                let entries = folder(&db, number, None, "/www", 0).unwrap();
+                entries.into_iter().map(|e| (e.name, e.size, e.first, e.last)).collect::<Vec<_>>()
+            };
+            let row = |name: &str, size, first, last| (name.to_string(), size, first, last);
+            assert_eq!(names(1), [row("a", 1, 1, 4), row("b", 2, 1, 1), row("c_d", 3, 1, 1)]);
+            assert_eq!(names(2), [row("new", 0, 2, 4), row("a", 1, 1, 4), row("b", 20, 2, 2)]);
+            assert_eq!(names(4), [row("new", 0, 2, 4), row("a", 1, 1, 4), row("b", 2, 4, 4)]);
+            assert_eq!(names(3), [], "another machine");
+            let sizes =
+                |path| versions(&db, "a.m1", Some("files"), path).unwrap().iter().map(|e| e.size).collect::<Vec<_>>();
+            assert_eq!((sizes("/www/b"), sizes("/www/a"), sizes("/other")), (vec![2, 20, 2], vec![1], vec![]));
+            assert_eq!(entries(&db, 2, None, "/www/b").unwrap()[0].size, 20);
+            assert!(entries(&db, 2, None, "/www/c_d").unwrap().is_empty() && entries(&db, 9, None, "/www/a").is_err());
+            assert!(entries(&db, 2, Some("other"), "/www/b").unwrap().is_empty());
+
+            let found = |text| {
+                let found = find(&db, text, 0).unwrap();
+                found.into_iter().map(|f| (f.newest.name, f.newest.size, f.versions, f.newest.last)).collect::<Vec<_>>()
+            };
+            assert_eq!(found("B"), [row("b", 2, 3, 4)]);
+            assert_eq!((found("_"), found("%")), (vec![row("c_d", 3, 1, 1)], vec![]));
+            assert_eq!(found("ww/a"), [row("a", 1, 1, 4)]);
+
+            let changes = |a, b| {
+                let changes = compare(&db, a, b, 0).unwrap();
+                changes.into_iter().map(|c| (c.name, c.change, c.before, c.after)).collect::<Vec<_>>()
+            };
+            let row = |name: &str, change: &str, before, after| (name.to_string(), change.to_string(), before, after);
+            assert_eq!(
+                changes(1, 2),
+                [
+                    row("b", "changed", Some(2), Some(20)),
+                    row("c_d", "removed", Some(3), None),
+                    row("new", "added", None, Some(0))
+                ]
+            );
+            assert_eq!(changes(2, 4), [row("b", "changed", Some(20), Some(2))]);
+            assert!(compare(&db, 1, 3, 0).is_err(), "two machines cannot be compared");
+        });
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_read_only_stops_its_own_machine() {
+        with_catalogue("unreadable", |path| {
+            let all = [held(1, "a.m1"), held(3, "a.m2"), held(4, "a.m1")];
+            let list = |snapshot: &str| if snapshot == "1" { files(&["bad"]) } else { history(snapshot) };
+            assert_eq!(format!("{:#}", catch_up(path, &all, list).unwrap_err()), "backup 1: restic failed");
+            let db = open(path).unwrap();
+            assert_eq!(folder(&db, 3, None, "/", 0).unwrap().len(), 1);
+            assert!(machine_of(&db, 1).is_err() && machine_of(&db, 4).is_err(), "nothing is wrong or missing in it");
+            catch_up(path, &all, history).unwrap();
+            assert_eq!(folder(&db, 4, None, "/www", 0).unwrap().len(), 3);
+        });
+    }
+
+    #[test]
+    fn files_whose_names_look_the_same_do_not_stop_the_list() {
+        with_catalogue("same", |path| {
+            let list = |_: &str| files(&["/\u{fffd} 1 01:00:00Z", "/\u{fffd} 1 01:00:00Z", "/a 1 01:00:00Z"]);
+            catch_up(path, &[held(1, "a.m1"), held(2, "a.m1")], list).unwrap();
+            assert_eq!(folder(&open(path).unwrap(), 2, None, "/", 0).unwrap().len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_full_disk_is_no_damage() {
+        let error = |code| anyhow::Error::from(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None));
+        assert!(!damaged(&error(rusqlite::ffi::SQLITE_FULL)) && !damaged(&error(rusqlite::ffi::SQLITE_BUSY)));
+        assert!(damaged(&error(rusqlite::ffi::SQLITE_CORRUPT)) && damaged(&error(rusqlite::ffi::SQLITE_NOTADB)));
+    }
+
+    #[test]
+    fn it_forgets_backups_that_are_gone() {
+        with_catalogue("gone", |path| {
+            let mut all = vec![held(1, "a.m1"), held(2, "a.m1"), held(4, "a.m1")];
+            catch_up(path, &all, history).unwrap();
+            all.remove(1);
+            catch_up(path, &all, history).unwrap();
+            let db = open(path).unwrap();
+            let left = versions(&db, "a.m1", None, "/www/b").unwrap();
+            assert_eq!(left.iter().map(|e| (e.size, e.first, e.last)).collect::<Vec<_>>(), [(2, 1, 1), (2, 4, 4)]);
+            let new = &entries(&db, 4, None, "/www/new").unwrap()[0];
+            assert_eq!((new.first, new.last), (4, 4));
+            all.remove(0);
+            catch_up(path, &all, history).unwrap();
+            assert!(find(&db, "c_d", 0).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn half_a_list_is_no_backup_and_a_damaged_catalogue_is_made_again() {
+        with_catalogue("damaged", |path| {
+            catch_up(path, &[held(1, "a.m1")], history).unwrap();
+            let all = [held(1, "a.m1"), held(2, "a.m1")];
+            assert!(catch_up(path, &all, |_| files(&["/www dir 02:00:00Z", "broken"])).is_err());
+            assert_eq!(open(path).unwrap().query_row("SELECT count(*) FROM file", [], |row| row.get(0)), Ok(4));
+            catch_up(path, &all[1..], history).unwrap(); // the first one is missing now
+            catch_up(path, &all, history).unwrap();
+            let db = open(path).unwrap();
+            assert_eq!(folder(&db, 1, None, "/www", 0).unwrap().len(), 3);
+            assert_eq!(entries(&db, 2, None, "/www/b").unwrap()[0].size, 20);
+            remove(path).unwrap();
+            std::fs::write(path, "this is no database".repeat(100)).unwrap();
+            assert!(damaged(&catch_up(path, &all, history).unwrap_err()));
+        });
+    }
+}

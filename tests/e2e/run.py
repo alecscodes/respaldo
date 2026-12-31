@@ -4,7 +4,7 @@
 Root is only needed to prepare the test: a small disk, a memory limit and a separate user. Respaldo
 itself always runs as that user. Every scenario ends with an official `restic check --read-data`.
 """
-import fcntl, glob, hashlib, http.client, json, os, random, re, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import fcntl, glob, hashlib, http.client, io, json, os, random, re, shutil, signal, socket, sqlite3, stat, subprocess, sys, tarfile, tempfile, threading, time, urllib.parse, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.environ.get('RESPALDO_BIN', ROOT + '/target/x86_64-unknown-linux-musl/release')
@@ -132,6 +132,12 @@ class Bench:
     def kill_vault(self):
         self.vault.kill(), self.vault.wait()
 
+    def stop_vault(self):
+        """Also waits for a restic that the vault started."""
+        self.kill_vault()
+        with open(self.srv + '/lock') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
     def owner(self, method, path, *body, code=200):
         """What only the owner of the server may do. Returns the answer."""
         c = http.client.HTTPConnection('vault')
@@ -159,9 +165,7 @@ class Bench:
         return subprocess.run([self.bin + '/restic', '-r', self.srv + '/apps/me.site', '--no-cache', *args], env=env, capture_output=True, text=True)
 
     def verify(self):
-        self.kill_vault()
-        with open(self.srv + '/lock') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)  # a restic that the vault started may still be deleting
+        self.stop_vault()
         r = self.restic('check', '--read-data')
         self.check(r.returncode == 0, 'official restic check --read-data' + ('' if r.returncode == 0 else '\n' + (r.stdout + r.stderr)[-900:]))
 
@@ -443,7 +447,7 @@ def confirmed(b):
     b.check(not os.path.exists(b.srv + '/state/me.site.run') and len(b.backups()) == 1, 'and the run is closed')
     b.run('now', 'site')
     b.check([x['backup'] for x in b.backups()] == [1, 2], 'the next one gets the next number')
-    b.kill_vault()
+    b.stop_vault()
     good = open(b.srv + '/state/me.site.json').read()
     for what, content in (('damaged', good[:-20]), ('from another version', good.replace('"version":1', '"version":2'))):
         write(b.srv + '/state/me.site.json', content)
@@ -1144,6 +1148,109 @@ def panel(b):
     b.kill_vault(), b.start_vault(), b.run('init', 'shop', machine='m2'), b.run('now', 'shop', machine='m2')
 
 
+def files(b):
+    """The owner looks into the backups, and downloads from them."""
+    data = b.home + '/data/'
+    blob(data + 'big.bin', 12, 1), os.makedirs(data + 'empty'), os.makedirs(data + 'www/ăî 日'), write(data + 'www/ăî 日/a%b_c.txt', 'one'), write(data + 'www/page.html', '<script>alert(1)</script>')
+    os.symlink('../../outside', data + 'www/link'), os.chmod(data + 'www/page.html', 0o640), os.utime(data + 'www/page.html', (1e9, 1e9)), write(data + 'gone.txt', 'x' * 1000)
+    # Names that are no text, and one that a Windows program could take for a path.
+    odd = os.fsencode(data) + b'odd/'
+    os.makedirs(odd)
+    for name in (b'caf\xe9', b'caf\xe8', b'..\\evil'):
+        write(odd + name, name.hex())
+    b.setup(apps=(('m1', 'site'),))
+    with open(b.home + '/m1/config.toml', 'a') as config:
+        config.write(f'[apps.site.databases.shop]\ntype = "sqlite"\npath = "{b.home}/shop.sqlite"\n')
+    with sqlite3.connect(b.home + '/shop.sqlite') as db:
+        db.execute('CREATE TABLE t (x)')
+    sh('chown', '-R', f'{USER}:{USER}', b.home), b.run('now', 'site')
+    write(data + 'www/ăî 日/a%b_c.txt', 'three'), os.remove(data + 'gone.txt'), write(data + 'new.txt', 'new'), b.run('now', 'site')
+    query = lambda what, **values: b.owner('GET', f'me.site/{what}?{urllib.parse.urlencode(values)}')
+    made = lambda: os.path.exists(b.dir + '/secrets/catalogue/me.site') and open(b.dir + '/secrets/catalogue/me.site', 'rb').read(7) != b'damaged'
+
+    def ready(number):
+        try:
+            return made() and any(x['last'] == number for x in query('find', text='new.txt'))
+        except SystemExit:
+            return False  # the file is there, and its tables not yet
+    b.wait(lambda: ready(2), 'the list of files is made after the backup')
+    names = lambda number, path: [x['name'] for x in query(f'{number}/files', path=path)]
+    b.check(names(1, data[:-1]) == ['empty', 'odd', 'www', 'big.bin', 'gone.txt'] and names(2, data[:-1]) == ['empty', 'odd', 'www', 'big.bin', 'new.txt'], 'each backup shows its own files')
+    b.check(names(1, data + 'www') == ['ăî 日', 'link', 'page.html'], 'names in every language are right')
+    b.check([(x['name'], x['versions'], x['size']) for x in query('find', text='B_C')] == [('a%b_c.txt', 2, 5)], 'a search goes through all backups')
+    b.check([x['size'] for x in query('versions', machine='me.m1', path=data + 'www/ăî 日/a%b_c.txt')] == [3, 5], 'a file shows its versions')
+    changes = [(x['name'], x['change']) for x in query('1/compare/2')]
+    b.check(sorted(x for x in changes if x[0] != 'shop.sqlite') == [('a%b_c.txt', 'changed'), ('gone.txt', 'removed'), ('new.txt', 'added')], 'two backups can be compared')
+
+    def get(format, *paths, part='files', number=1, headers={}, code=200):
+        places = [{'part': part, 'path': path} for path in paths]
+        ticket = b.owner('POST', f'me.site/{number}/ticket', {'format': format, 'places': places}, code=code)
+        return fetch(ticket['ticket'], headers) if code == 200 else None
+
+    def fetch(ticket, headers={}):
+        c = http.client.HTTPConnection('127.0.0.1', b.port, timeout=60)
+        c.request('GET', f'/-/files/{ticket}/x', headers=headers)
+        r = c.getresponse()
+        r.content = r.read()
+        return r
+    whole = open(data + 'big.bin', 'rb').read()
+    r = get('file', data + 'big.bin')
+    b.check(r.content == whole and r.getheader('content-length') == str(len(whole)), 'a file is downloaded')
+    r = get('file', data + 'big.bin', headers={'range': 'bytes=5000000-'})
+    b.check((r.status, r.content == whole[5_000_000:], r.getheader('content-range')) == (206, True, f'bytes 5000000-{len(whole) - 1}/{len(whole)}'), 'and goes on after an interruption')
+    r = get('view', data + 'www/page.html')
+    b.check(r.content == b'<script>alert(1)</script>' and r.getheader('content-type').startswith('text/plain') and 'sandbox' in r.getheader('content-security-policy') and r.getheader('x-content-type-options') == 'nosniff', 'a page is only shown as text')
+    get('view', data + 'big.bin', code=413), get('file', data + 'www', code=400), get('file', data + 'none', code=404), get('zip', code=400), get('tar', '/', part='other', code=404), get('file', data + 'www/link', code=400)
+    b.check(fetch('0' * 64).status == 404, 'without a ticket there is nothing')
+    get('file', data + 'odd/caf\ufffd', code=400), b.owner('GET', f'me.site/{2 ** 63}/files?path=/', code=404)
+    archive = zipfile.ZipFile(io.BytesIO(get('zip', data + 'odd').content))
+    b.check(sorted(archive.namelist()) == ['odd/', 'odd/..%5Cevil', 'odd/caf%E8', 'odd/caf%E9'] and archive.read('odd/caf%E9') == b'636166e9', 'names that are no text are not lost in a ZIP')
+    archive = tarfile.open(fileobj=io.BytesIO(get('tar', data + 'odd').content), errors='surrogateescape')
+    b.check(sorted(os.fsencode(x.name) for x in archive)[1:] == [b'odd/..\\evil', b'odd/caf\xe8', b'odd/caf\xe9'], 'and are the same in a TAR')
+    b.check(all(oct(os.stat(b.dir + path).st_mode & 0o077) == '0o0' for path in ('/secrets/catalogue', '/secrets/catalogue/me.site')), 'the list of files is private')
+
+    archive = tarfile.open(fileobj=io.BytesIO(get('tar', data + 'www', data + 'empty', data + 'gone.txt').content))
+    names = sorted(x.name for x in archive)
+    b.check(names == ['empty', 'gone.txt', 'www', 'www/link', 'www/page.html', 'www/ăî 日', 'www/ăî 日/a%b_c.txt'], f'chosen files and folders are one archive')
+    page = archive.getmember('www/page.html')
+    b.check((page.mode & 0o777, page.mtime) == (0o640, 1e9) and archive.extractfile('www/ăî 日/a%b_c.txt').read() == b'one' and archive.getmember('www/link').linkname == '../../outside', 'with permissions, times and links')
+    archive = zipfile.ZipFile(io.BytesIO(get('zip', data + 'www', data + 'www/page.html', data + 'big.bin', data + 'big.bin').content))
+    b.check(archive.getinfo('www/page.html').date_time == (2001, 9, 9, 1, 46, 40), 'also with times')
+    b.check(archive.testzip() is None and archive.read('big.bin') == whole and archive.read('www/ăî 日/a%b_c.txt') == b'one' and 'www/ăî 日/' in archive.namelist(), 'or a ZIP')
+    dump = get('tar', '/shop.sqlite', part='shop')
+    b.check(b'SQLite format 3' in dump.content, 'a database is downloaded too')
+
+    slow = [socket.create_connection(('127.0.0.1', b.port)) for _ in range(4)]
+    ticket = b.owner('POST', 'me.site/1/ticket', {'format': 'file', 'places': [{'part': 'files', 'path': data + 'big.bin'}]})['ticket']
+    for c in slow:
+        c.sendall(f'GET /-/files/{ticket}/x HTTP/1.1\r\nhost: x\r\n\r\n'.encode()), c.recv(100)
+    b.check(fetch(ticket).status == 503, 'one account cannot use all of the server')
+    for c in slow:
+        c.close()
+    b.wait(lambda: fetch(ticket).content == whole, 'and browsers that are gone do not count')
+
+    c = socket.create_connection(('127.0.0.1', b.port))
+    ticket = b.owner('POST', 'me.site/1/ticket', {'format': 'file', 'places': [{'part': 'files', 'path': data + 'big.bin'}]})['ticket']
+    c.sendall(f'GET /-/files/{ticket}/x HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n'.encode())
+    got = c.recv(1000)
+    b.owner('POST', 'me.site/1/trash'), b.owner('POST', 'me.site/1/delete'), time.sleep(3)
+    b.check(len(b.restic_snapshots()) == 4, 'nothing is deleted while somebody downloads')
+    while more := c.recv(1 << 20):
+        got += more
+    b.check(got.endswith(whole[-1000:]), 'so the download ends well')
+    b.kill_vault(), b.start_vault(), b.wait(lambda: len(b.restic_snapshots()) == 2, 'then it goes')
+    b.wait(lambda: not query('find', text='gone.txt'), 'and its files are not found any more')
+    b.kill_vault(), write(b.dir + '/secrets/catalogue/me.site', 'damaged' * 1000), b.start_vault(), b.run('now', 'site')
+    b.wait(lambda: ready(3), 'a damaged list is made again')
+    pack = max(glob.glob(b.srv + '/apps/me.site/data/*/*'), key=os.path.getsize)
+    os.chmod(pack, 0o600), os.rename(pack, b.dir + '/pack')
+    try:
+        cut = len(get('file', data + 'big.bin', number=3).content) < len(whole)
+    except (http.client.IncompleteRead, ConnectionError):
+        cut = True
+    b.check(cut, 'when data is missing the download breaks off, and does not look complete'), os.rename(b.dir + '/pack', pack)
+
+
 def leave_lock(b):
     """What a cleaning leaves behind when it is cut short."""
     env = {'RESTIC_PASSWORD_FILE': b.dir + '/secrets/passwords/me.site', 'PATH': '/usr/bin:/bin', 'HOME': b.dir}
@@ -1198,7 +1305,7 @@ def rules(b):
     b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, linking, panel, copied_key, retention, space, databases, schedule, full_disk, full_server, slow_connection, restore, rules)}
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, linking, panel, copied_key, retention, space, databases, schedule, full_disk, full_server, slow_connection, restore, rules, files)}
 
 
 def main():

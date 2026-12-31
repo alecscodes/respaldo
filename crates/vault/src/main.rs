@@ -2,6 +2,8 @@
 
 mod admin;
 mod auth;
+mod catalogue;
+mod download;
 mod link;
 mod maintenance;
 mod registry;
@@ -10,6 +12,7 @@ mod runs;
 mod settings;
 mod space;
 mod store;
+mod tickets;
 
 use anyhow::{Context, bail, ensure};
 use auth::Caller;
@@ -83,6 +86,7 @@ struct Vault {
     nonces: auth::Nonces,
     runs: runs::Runs,
     registry: registry::Registry,
+    downloads: download::Downloads,
     /// Held while the vault cleans up.
     cleaning: tokio::sync::Mutex<()>,
     /// What was last said about the space of each app.
@@ -272,7 +276,7 @@ async fn route(vault: &Arc<Vault>, request: &Parts, body: Body) -> Res<Response>
     }
 }
 
-/// What a machine says and asks about itself. No app has the name `-`.
+/// What is not about one app. No app has the name `-`.
 async fn route_machine(vault: &Arc<Vault>, request: &Parts, rest: &[&str], body: Body) -> Res<Response> {
     match (&request.method, rest) {
         (&Method::POST, ["link"]) => {
@@ -284,6 +288,8 @@ async fn route_machine(vault: &Arc<Vault>, request: &Parts, rest: &[&str], body:
             let greeting = link::hello(vault, &caller.machine, hello, address.unwrap_or_default().trim()).await?;
             Ok(vault.answer(&caller, &greeting))
         }
+        // For a browser. The name at the end is only for the person who sees the address.
+        (&Method::GET, ["files", ticket, _name]) => download::serve(vault, ticket, &request.headers).await,
         (&Method::POST, ["report"]) => {
             let caller = auth::check(vault, request)?;
             let text = runs::read_text(body, &caller).await?;
@@ -382,6 +388,9 @@ async fn main() -> anyhow::Result<()> {
          Read the terms with `respaldo-vault --terms` and check the code. If you accept them, start again with \
          --accept-terms or RESPALDO_ACCEPT_TERMS=yes. If you do not, do not use Respaldo."
     );
+    // SAFETY: this only changes a number of this process. All that it makes is for its own user, because the names
+    // of files can be private too.
+    unsafe { libc::umask(0o077) };
     for folder in ["apps", "state"] {
         std::fs::create_dir_all(data.join(folder))?;
     }
@@ -405,6 +414,7 @@ async fn main() -> anyhow::Result<()> {
         seen: Default::default(),
         started: now_ms(),
         nonces: Default::default(),
+        downloads: Default::default(),
         cleaning: Default::default(),
         notices: Default::default(),
         spaces: Default::default(),

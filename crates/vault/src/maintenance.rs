@@ -3,7 +3,7 @@
 //! the owner when that is not enough.
 
 use crate::{
-    Vault,
+    Vault, catalogue,
     registry::{Book, sure},
     runs::{self, AFTER_START, restic},
     settings::Config,
@@ -28,7 +28,7 @@ pub async fn every_hour(vault: Arc<Vault>) {
             if vault.registry.read(app, |book| book.removed).await == Ok(true) {
                 bury(&vault, app, passed).await;
             } else {
-                clean(&vault, app, passed).await;
+                tend(&vault, app, passed).await;
             }
         }
         tokio::time::sleep(HOUR).await;
@@ -38,7 +38,15 @@ pub async fn every_hour(vault: Arc<Vault>) {
 /// Without making anybody wait.
 pub fn clean_now(vault: &Arc<Vault>, app: &str) {
     let (vault, app) = (vault.clone(), app.to_string());
-    tokio::spawn(async move { clean(&vault, &app, Duration::ZERO).await });
+    tokio::spawn(async move { tend(&vault, &app, Duration::ZERO).await });
+}
+
+async fn tend(vault: &Arc<Vault>, app: &str, passed: Duration) {
+    // One at a time. While the list of files is made nothing can be deleted, and the next cleaning would leave its
+    // work for an hour later.
+    let _turn = vault.cleaning.lock().await;
+    clean(vault, app, passed).await;
+    catalogue::update(vault, app).await;
 }
 
 /// What the owner should know now.
@@ -69,6 +77,7 @@ async fn delete(vault: &Vault, app: &str) -> anyhow::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
+    catalogue::remove(&catalogue::path(vault, app))?;
     let password = vault.settings.now().apps.get(app).map(|app| app.password_file.clone());
     let forget = |config: &mut Config| {
         config.apps.remove(app);
@@ -85,8 +94,6 @@ async fn delete(vault: &Vault, app: &str) -> anyhow::Result<()> {
 }
 
 async fn clean(vault: &Vault, app: &str, passed: Duration) {
-    // Another one would find the app closed and leave its work for an hour later.
-    let _turn = vault.cleaning.lock().await;
     if let Err(e) = make_room(vault, app, passed).await {
         warn(format!("{app}: cannot clean up, trying again in an hour: {e:#}"));
     }
@@ -172,7 +179,7 @@ async fn prune_after_junk(vault: &Vault, app: &str) -> anyhow::Result<()> {
         .await
         .map_err(|(_, why)| anyhow!(why))?
         .into_iter()
-        .flat_map(|b| b.snapshots)
+        .flat_map(|b| b.parts.into_values())
         .collect();
     for id in store::names(&folder).await?.iter().filter(|id| !confirmed.contains(id)) {
         store::remove(&folder.join(id)).await?;
