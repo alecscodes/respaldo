@@ -1,0 +1,17 @@
+[package]
+name = "respaldo-protocol"
+description = "What a machine signs on every request"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+hex.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

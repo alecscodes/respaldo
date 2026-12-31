@@ -1,0 +1,53 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  TARGET: x86_64-unknown-linux-musl
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -yq musl-tools
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+      - run: cargo build --release --locked --target "$TARGET"
+      - run: scripts/get-restic.sh
+      - run: tar -cf programs.tar "target/$TARGET/release/respaldo" "target/$TARGET/release/respaldo-vault" .bin/restic
+      - uses: actions/upload-artifact@v4
+        with:
+          name: programs
+          path: programs.tar
+          retention-days: 3
+  e2e:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [attack, killed, stopped, server-dies, full-disk, restore, rules]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: programs
+      - run: tar -xf programs.tar
+      - run: sudo apt-get install -yq python3-cryptography
+      - run: sudo /usr/bin/python3 tests/e2e/run.py ${{ matrix.scenario }}

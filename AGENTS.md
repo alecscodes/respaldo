@@ -1,0 +1,30 @@
+# Working on Respaldo
+
+Self-hosted backups: `crates/agent` (the `respaldo` command), `crates/vault` (storage), `crates/protocol` (shared, signed requests). The panel comes later, in `panel/`. Read `docs/architecture.md` before you change how the parts talk to each other.
+
+## Rules
+
+- **Never lose or falsely report a backup.** If a change trades safety for speed or convenience, keep safety.
+- Machines never get a way to delete or replace data. Deleting belongs to the vault alone.
+- The vault trusts nothing it is told: it checks signatures, hashes, names and whose run is open.
+- No secrets on command lines, in logs or in error messages.
+- restic is the only program that writes, prunes and checks repositories. Do not write another engine.
+- The agent runs without root, on old and shared machines: a static binary, little memory, little disk space.
+- Everything a user can see is in simple English. No email notifications: that was decided.
+- No interface code before the design in `docs/design` is approved.
+- The terms (`LICENSE`, `DISCLAIMER.md`) have to be accepted before anything runs. New terms never stop a scheduled backup.
+- Comments say why, not what. Prefer the shortest code that is still clear.
+
+## Checks
+
+```bash
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+The end-to-end scenarios need root for the test bench only, a static build and restic:
+
+```bash
+scripts/get-restic.sh && cargo build --release --target x86_64-unknown-linux-musl && sudo tests/e2e/run.py
+```
+
+`sudo tests/e2e/run.py attack` runs one scenario. A change to the protocol, the vault or the agent needs a scenario that fails without it.
