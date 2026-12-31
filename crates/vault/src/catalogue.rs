@@ -24,7 +24,8 @@ use std::{
 /// never changes is one row, whatever the number of backups.
 const TABLES: &str = "
     BEGIN;
-    CREATE TABLE recording (number INTEGER PRIMARY KEY, machine TEXT NOT NULL, upheaval TEXT);
+    CREATE TABLE recording (number INTEGER PRIMARY KEY, machine TEXT NOT NULL, upheaval TEXT, size INTEGER NOT NULL,
+        added INTEGER NOT NULL);
     CREATE TABLE folder (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
     CREATE TABLE file (
         machine TEXT NOT NULL, part TEXT NOT NULL, folder INTEGER NOT NULL, name TEXT NOT NULL,
@@ -199,14 +200,26 @@ fn damaged(error: &anyhow::Error) -> bool {
 
 type Nodes = Box<dyn Iterator<Item = anyhow::Result<Node>>>;
 
+/// How large a snapshot is, and how much of that was new. Restic writes this into the snapshot.
+#[derive(Default, Deserialize)]
+struct Summary {
+    total_bytes_processed: u64,
+    data_added_packed: u64,
+}
+
+#[derive(Deserialize)]
+struct Snapshot {
+    summary: Summary,
+}
+
 /// The files in a snapshot, one after the other, because there can be millions.
-fn list(vault: &Vault, app: &str, snapshot: &str) -> anyhow::Result<Nodes> {
+fn list(vault: &Vault, app: &str, snapshot: &str) -> anyhow::Result<(Summary, Nodes)> {
     let mut command = runs::command(vault, app)?;
     let mut child = command.args(["ls", "--json", "--no-lock", snapshot]).stdout(Stdio::piped()).spawn()?;
     let mut lines = BufReader::new(child.stdout.take().context("no output from restic")?).lines();
-    lines.next().context("restic did not list the backup")??; // about the snapshot itself
+    let Snapshot { summary } = serde_json::from_str(&lines.next().context("restic did not list the backup")??)?;
     let mut child = Some(child);
-    Ok(Box::new(std::iter::from_fn(move || match lines.next() {
+    let nodes = std::iter::from_fn(move || match lines.next() {
         Some(line) => Some(line.map_err(Into::into).and_then(|line| Ok(serde_json::from_str(&line)?))),
         // Without this, half a list would look like a backup in which files are gone.
         None => match child.take()?.wait() {
@@ -214,10 +227,15 @@ fn list(vault: &Vault, app: &str, snapshot: &str) -> anyhow::Result<Nodes> {
             Ok(status) => Some(Err(anyhow::anyhow!("restic ls: {status}"))),
             Err(e) => Some(Err(e.into())),
         },
-    })))
+    });
+    Ok((summary, Box::new(nodes)))
 }
 
-fn catch_up(path: &std::path::Path, held: &[Held], list: impl Fn(&str) -> anyhow::Result<Nodes>) -> anyhow::Result<()> {
+fn catch_up(
+    path: &std::path::Path,
+    held: &[Held],
+    list: impl Fn(&str) -> anyhow::Result<(Summary, Nodes)>,
+) -> anyhow::Result<()> {
     let mut db = open(path)?;
     let mut known: HashMap<u64, String> = db
         .prepare("SELECT number, machine FROM recording")?
@@ -276,13 +294,13 @@ fn upheaval(db: &Connection, number: u64, machine: &str) -> rusqlite::Result<Opt
 }
 
 /// Compares a backup with the last one of the same machine, and writes down only what is different.
-fn add(db: &Transaction, backup: &Held, list: impl Fn(&str) -> anyhow::Result<Nodes>) -> anyhow::Result<()> {
+fn add(db: &Transaction, backup: &Held, list: impl Fn(&str) -> anyhow::Result<(Summary, Nodes)>) -> anyhow::Result<()> {
     let Held { number, machine, parts, .. } = backup;
     db.execute_batch(
         "CREATE TEMP TABLE now (part, folder INTEGER, name, kind, size, mode, time_ms, changed_ms);
          CREATE TEMP TABLE same (id INTEGER PRIMARY KEY);",
     )?;
-    let mut unclear = false;
+    let (mut unclear, mut size, mut added) = (false, 0, 0);
     {
         // SQLite reads the time, because the text is in the time zone of the machine, and that changes in summer.
         let time = "ifnull(CAST(unixepoch(?, 'subsec') * 1000 AS INTEGER), 0)";
@@ -291,7 +309,10 @@ fn add(db: &Transaction, backup: &Held, list: impl Fn(&str) -> anyhow::Result<No
         let mut find_folder = db.prepare("SELECT id FROM folder WHERE path = ?")?;
         for (part, snapshot) in parts {
             let mut last: Option<(String, i64)> = None;
-            for node in list(snapshot)? {
+            let (summary, nodes) = list(snapshot)?;
+            size += summary.total_bytes_processed;
+            added += summary.data_added_packed;
+            for node in nodes {
                 let Node { path, kind, size, mode, mtime, ctime } = node?;
                 unclear |= path.contains(char::REPLACEMENT_CHARACTER);
                 let (folder, name) = split(&path);
@@ -332,7 +353,7 @@ fn add(db: &Transaction, backup: &Held, list: impl Fn(&str) -> anyhow::Result<No
         params![number, machine],
     )?;
     let upheaval = upheaval(db, *number, machine)?;
-    db.execute("INSERT INTO recording VALUES (?, ?, ?)", params![number, machine, upheaval])?;
+    db.execute("INSERT INTO recording VALUES (?, ?, ?, ?, ?)", params![number, machine, upheaval, size, added])?;
     db.execute_batch("DROP TABLE now; DROP TABLE same;")?;
     Ok(())
 }
@@ -365,6 +386,12 @@ pub async fn ask<T: Send + 'static>(
         warn(format!("{app}: cannot read the list of files: {e}"));
         (StatusCode::INTERNAL_SERVER_ERROR, "the list of files cannot be read")
     })
+}
+
+/// The size of each backup, and how much its machine had to send.
+pub fn sizes(db: &Connection) -> rusqlite::Result<HashMap<u64, (u64, u64)>> {
+    let mut query = db.prepare("SELECT number, size, added FROM recording")?;
+    query.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?.collect()
 }
 
 fn machine_of(db: &Connection, number: u64) -> rusqlite::Result<String> {
@@ -400,6 +427,17 @@ pub fn entries(db: &Connection, number: u64, part: Option<&str>, path: &str) -> 
     );
     let place = named_params! { ":path": folder, ":name": name, ":part": part, ":machine": machine, ":number": number };
     db.prepare(&query)?.query_map(place, Entry::read)?.collect()
+}
+
+/// How much is in a folder of a backup, with everything below it.
+pub fn weight(db: &Connection, number: u64, part: &str, path: &str) -> rusqlite::Result<u64> {
+    let below = format!("{}/", path.trim_end_matches('/'));
+    let query = format!(
+        "SELECT ifnull(sum(size), 0) FROM file WHERE part = :part AND {IN}
+             AND folder IN (SELECT id FROM folder WHERE path = :path OR substr(path, 1, length(:below)) = :below)"
+    );
+    let place = named_params! { ":path": path, ":below": below, ":part": part, ":machine": machine_of(db, number)?, ":number": number };
+    db.query_row(&query, place, |row| row.get(0))
 }
 
 /// Searches all backups. With a slash in it, the text is compared with the whole path.
@@ -469,19 +507,25 @@ mod tests {
         Held { number, keep: false, trashed: false, machine: machine.into(), parts }
     }
 
-    fn files(of: &'static [&'static str]) -> anyhow::Result<Nodes> {
-        Ok(Box::new(of.iter().map(|line| {
-            let [path, size, time] = line.split(' ').collect::<Vec<_>>()[..] else { anyhow::bail!("restic failed") };
-            let kind = if size == "dir" { "dir" } else { "file" };
-            Ok(Node {
-                path: path.into(),
-                kind: kind.into(),
-                size: size.parse().unwrap_or(0),
-                mode: 0o100_644,
-                mtime: format!("2026-01-01T{time}"),
-                ctime: String::new(),
-            })
-        })))
+    fn files(of: &'static [&'static str]) -> anyhow::Result<(Summary, Nodes)> {
+        let summary = Summary { total_bytes_processed: of.len() as u64, data_added_packed: 1 };
+        Ok((
+            summary,
+            Box::new(of.iter().map(|line| {
+                let [path, size, time] = line.split(' ').collect::<Vec<_>>()[..] else {
+                    anyhow::bail!("restic failed")
+                };
+                let kind = if size == "dir" { "dir" } else { "file" };
+                Ok(Node {
+                    path: path.into(),
+                    kind: kind.into(),
+                    size: size.parse().unwrap_or(0),
+                    mode: 0o100_644,
+                    mtime: format!("2026-01-01T{time}"),
+                    ctime: String::new(),
+                })
+            })),
+        ))
     }
 
     /// Runs `test` with a catalogue in a folder of its own.
@@ -501,7 +545,7 @@ mod tests {
         &["/www dir 02:00:00Z", "/www/a 1 01:00:00Z", "/www/b 2 01:00:00Z", "/www/new dir 02:00:00Z"],
     ];
 
-    fn history(snapshot: &str) -> anyhow::Result<Nodes> {
+    fn history(snapshot: &str) -> anyhow::Result<(Summary, Nodes)> {
         files(HISTORY[snapshot.parse::<usize>()?])
     }
 
@@ -521,6 +565,10 @@ mod tests {
             assert_eq!(names(2), [row("new", 0, 2, 4), row("a", 1, 1, 4), row("b", 20, 2, 2)]);
             assert_eq!(names(4), [row("new", 0, 2, 4), row("a", 1, 1, 4), row("b", 2, 4, 4)]);
             assert_eq!(names(3), [], "another machine");
+            let weights = [(1, "/www"), (2, "/www"), (2, "/"), (2, "/ww"), (3, "/")]
+                .map(|(n, path)| weight(&db, n, "files", path));
+            assert_eq!(weights.map(Result::unwrap), [6, 21, 21, 0, 9]);
+            assert_eq!(sizes(&db).unwrap(), [(1, (4, 1)), (2, (4, 1)), (3, (1, 1)), (4, (4, 1))].into());
             let sizes =
                 |path| versions(&db, "a.m1", Some("files"), path).unwrap().iter().map(|e| e.size).collect::<Vec<_>>();
             assert_eq!((sizes("/www/b"), sizes("/www/a"), sizes("/other")), (vec![2, 20, 2], vec![1], vec![]));
@@ -593,7 +641,7 @@ mod tests {
                     mtime: format!("2026-01-01T0{number}:00:00Z"),
                     ctime: String::new(),
                 };
-                Ok(Box::new((0..count).map(move |n| Ok(line(n)))) as Nodes)
+                Ok((Summary::default(), Box::new((0..count).map(move |n| Ok(line(n)))) as Nodes))
             };
             catch_up(path, &[1, 2, 3, 4, 5, 6, 7].map(|number| held(number, "a.m1")), list).unwrap();
             let db = open(path).unwrap();
