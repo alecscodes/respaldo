@@ -21,6 +21,7 @@ class Bench:
         self.dir = tempfile.mkdtemp(prefix='respaldo-', dir=os.environ.get('RESPALDO_WORK'))
         self.home, self.srv = self.dir + '/home', self.dir + '/srv'
         self.vault = None
+        self.app = 'me.site'  # the one that is checked in the end
         os.makedirs(self.home), os.makedirs(self.srv)
         os.chmod(self.dir, 0o755)
         # The test user may not be allowed into the folder of the project.
@@ -161,8 +162,8 @@ class Bench:
         self.check(done(), what)
 
     def restic(self, *args):
-        env = {'RESTIC_PASSWORD_FILE': self.dir + '/secrets/passwords/me.site', 'PATH': '/usr/bin:/bin', 'HOME': self.dir}
-        return subprocess.run([self.bin + '/restic', '-r', self.srv + '/apps/me.site', '--no-cache', *args], env=env, capture_output=True, text=True)
+        env = {'RESTIC_PASSWORD_FILE': self.dir + '/secrets/passwords/' + self.app, 'PATH': '/usr/bin:/bin', 'HOME': self.dir}
+        return subprocess.run([self.bin + '/restic', '-r', self.srv + '/apps/' + self.app, '--no-cache', *args], env=env, capture_output=True, text=True)
 
     def verify(self):
         self.stop_vault()
@@ -1251,6 +1252,100 @@ def files(b):
     b.check(cut, 'when data is missing the download breaks off, and does not look complete'), os.rename(b.dir + '/pack', pack)
 
 
+def uploads(b):
+    """The owner uploads files in the browser. The connection, the vault and the disk fail in between."""
+    piece, archives = 32 << 20, 'me.archives'
+    b.app = archives
+    b.setup(apps=(('m1', 'archives'),), limit_mb=200)
+    folder = b.dir + '/upload/'
+    os.makedirs(folder + 'photos'), blob(folder + 'game.pkg', 300, 1), write(folder + 'photos/ăî 日.jpg', 'photo'), write(folder + 'photos/empty', '')
+    paths, time_ms = ['photos/ăî 日.jpg', 'game.pkg', 'photos/empty'], 1_500_000_000_000
+    files = [{'path': path, 'size': os.path.getsize(folder + path), 'time_ms': time_ms} for path in paths]
+    start = lambda files, label='PS5', app=archives, code=200: b.owner('POST', app + '/uploads', {'label': label, 'files': files}, code=code)
+    # A piece belongs to one file, and files without content have none.
+    pieces = [open(folder + paths[0], 'rb').read()] + [open(folder + paths[1], 'rb').read()[at:at + piece] for at in range(0, 300 << 20, piece)]
+
+    def send(ticket, number, content, digest=None):
+        c = http.client.HTTPConnection('127.0.0.1', b.port, timeout=60)
+        try:
+            c.request('PUT', f'/-/uploads/{ticket}/{number}', content, {'x-respaldo-body': digest or hashlib.sha256(content).hexdigest()})
+        except ConnectionError:
+            pass  # the vault says no before it has read everything
+        try:
+            return c.getresponse().status
+        except (ConnectionError, http.client.HTTPException):
+            return None
+
+    def show(ticket):
+        c = http.client.HTTPConnection('127.0.0.1', b.port, timeout=60)
+        c.request('GET', '/-/uploads/' + ticket)
+        r = c.getresponse()
+        return json.loads(r.read()) if r.status == 200 else r.status
+
+    for bad in ([], [{'path': '../x', 'size': 1, 'time_ms': 0}], [files[0], files[0]], [files[0], {**files[0], 'path': 'photos'}]):
+        start(bad, code=400)
+    start(files, app='me.site', code=400), start(files, label='a,b', code=400), start([{**files[0], 'size': 1 << 60}], code=507)
+    b.check(True, 'names that leave the folder, or do not fit on the disk, are refused')
+    b.owner('GET', archives, code=404)
+    upload = start(files)['id']
+    allow = lambda id=upload: b.owner('POST', f'{archives}/uploads/{id}/ticket')['ticket']
+    ticket = allow()
+    # A machine that stopped in the middle of `respaldo init` has left this.
+    os.makedirs(f'{b.srv}/apps/{archives}/keys'), write(f'{b.srv}/apps/{archives}/keys/' + '0' * 64, '')
+    b.check(all(os.stat(b.srv + path).st_mode & 0o077 == 0 for path in ('/archives', '/archives/' + upload)), 'nobody else on the server can see it')
+    b.check(len(pieces) == 11 and show(ticket) == {'piece_size': piece, 'first': 0, 'here': [], 'problem': None}, 'the first upload makes its app')
+    b.check((send('0' * 64, 0, pieces[0]), send(ticket, 0, pieces[0], 'f' * 64), send(ticket, 0, pieces[0] + b'x'), send(ticket, 11, b'x')) == (403, 400, 400, 400), 'a wrong ticket, a damaged piece and a changed file are refused')
+    b.check(send(ticket, 4, pieces[4]) == 200 and show(ticket)['here'] == [4], 'pieces come in any order')
+    b.check(all(send(ticket, n, pieces[n]) == 200 for n in range(6)), 'the upload begins')
+    b.wait(lambda: show(ticket)['first'] == 1, 'small files are saved as soon as they are here')
+    b.kill_vault(), os.rename(b.srv + '/apps/' + archives, b.dir + '/away')
+    r = subprocess.run(b.vault_command(), capture_output=True, text=True, timeout=20)
+    b.check(r.returncode == 1 and 'is missing' in r.stderr, 'without its disk the vault does not start an upload again')
+    os.rename(b.dir + '/away', b.srv + '/apps/' + archives), b.start_vault()
+    b.check(show(ticket) == 403, 'after a restart the panel allows it again')
+    ticket = allow()
+    b.check(show(ticket)['here'] == [1, 2, 3, 4, 5] and b.owner('GET', archives + '/uploads')[0]['arrived'] == 6, 'and nothing is sent twice')
+    b.check([send(ticket, n, pieces[n]) for n in (6, 7, 0)] == [200] * 3, 'a piece that is sent again after a lost answer does no harm')
+    b.allow('m1', archives), b.run('init', 'archives'), os.makedirs(b.home + '/data'), write(b.home + '/data/x', 'x'), sh('chown', '-R', f'{USER}:{USER}', b.home)
+    send(ticket, 8, pieces[8]), time.sleep(.3), b.kill_vault()
+    b.start_vault()
+    ticket = allow()
+    b.wait(lambda: show(ticket)['first'] == 9, 'a vault that dies while it saves does it again')
+    b.check(b.run('now', 'archives').returncode == 0 and len(b.owner('GET', archives)) == 1, 'a machine can use the app in between')
+    b.check(all(send(ticket, n, pieces[n]) == 200 for n in (9, 10)), 'the last pieces arrive')
+    b.wait(lambda: show(ticket) == {'backup': 2}, 'and the upload is a backup')
+    b.check(send(ticket, 10, pieces[10]) in (404, None) and show(ticket) == {'backup': 2}, 'a piece that is sent again after that changes nothing')
+    b.check(os.listdir(b.srv + '/archives') == [] and b.owner('GET', archives + '/uploads') == [], 'without anything left beside it')
+    made = b.owner('GET', archives)[1]
+    b.check((made['label'], made['machine'], made['warnings'], sorted(made['parts'])) == ('PS5', 'me.upload', False, ['files', 'files-2', 'files-3']), 'with its name')
+    seen = lambda path: [(x['name'], x['size']) for x in b.owner('GET', archives + '/2/files?' + urllib.parse.urlencode({'path': path}))]
+    b.wait(lambda: os.path.exists(b.dir + '/secrets/catalogue/' + archives) and b.owner('GET', archives + '/find?text=game.pkg'), 'its files can be found')
+    b.check(seen('/') == [('photos', 0), ('game.pkg', 300 << 20)], 'the owner sees one folder')
+    b.check(seen('/photos') == [('empty', 0), ('ăî 日.jpg', 5)], 'whose files were saved at different times')
+    ticket = b.owner('POST', archives + '/2/ticket', {'format': 'tar', 'places': [{'path': '/photos'}, {'path': '/game.pkg'}]})['ticket']
+    c = http.client.HTTPConnection('127.0.0.1', b.port, timeout=60)
+    c.request('GET', f'/-/files/{ticket}/x')
+    r = c.getresponse()
+    b.check(r.status == 200, 'a download waits until old backups are deleted')
+    archive = tarfile.open(fileobj=io.BytesIO(r.read()))
+    game = archive.extractfile('game.pkg').read()
+    b.check(sorted(archive.getnames()) == ['game.pkg', 'photos', 'photos/empty', 'photos/ăî 日.jpg'] and game == b''.join(pieces[1:]) and all(archive.getmember(path).mtime == time_ms / 1000 for path in paths), 'and downloads exactly what was uploaded')
+    b.check('--unverified' in b.run('restore', 'archives', '2', '--target', b.home + '/back', code=1).err, 'no machine has signed it, and restore says so')
+    b.run('restore', 'archives', '2', '--target', b.home + '/back', '--unverified')
+    b.check(open(b.home + '/back/game.pkg', 'rb').read() == game and open(b.home + '/back/photos/ăî 日.jpg').read() == 'photo', 'with --unverified it does')
+    b.check('limit' in b.owner('GET', archives + '/space')['notice']['text'], 'an upload can go over the limit of the app')
+    gone = start(files)['id']
+    send(allow(gone), 0, pieces[0]), b.owner('DELETE', f'{archives}/uploads/{gone}')
+    b.check(os.listdir(b.srv + '/archives') == [] and len(b.owner('GET', archives)) == 2, 'an upload can be given up, and no upload was cleaned away')
+    empty = start(files[2:], label='empty')['id']
+    b.wait(lambda: show(allow(empty)) == {'backup': 3} if b.owner('GET', archives + '/uploads') else True, 'an upload without content is complete at once')
+    b.owner('PUT', archives, {'retention': {'daily': 1, 'weekly': 0, 'monthly': 0}, 'limit_mb': None, 'at': []}), [b.run('now', 'archives') for _ in range(4)]
+    trashed = lambda: [x['number'] for x in b.owner('GET', archives) if x['trashed']]
+    b.wait(lambda: trashed() == [1, 4], 'retention is about the backups of machines, and not about uploads')
+    five = [start(files[:1])['id'] for _ in range(5)]
+    start(files, code=409), [b.owner('DELETE', f'{archives}/uploads/{id}') for id in five]
+
+
 def leave_lock(b):
     """What a cleaning leaves behind when it is cut short."""
     env = {'RESTIC_PASSWORD_FILE': b.dir + '/secrets/passwords/me.site', 'PATH': '/usr/bin:/bin', 'HOME': b.dir}
@@ -1305,7 +1400,7 @@ def rules(b):
     b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, linking, panel, copied_key, retention, space, databases, schedule, full_disk, full_server, slow_connection, restore, rules, files)}
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, linking, panel, copied_key, retention, space, databases, schedule, full_disk, full_server, slow_connection, restore, rules, files, uploads)}
 
 
 def main():

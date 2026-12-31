@@ -2,7 +2,7 @@
 //! once: `curl --unix-socket <data>/admin/socket http://vault/site/space`
 
 use crate::{
-    Fail, Res, Vault,
+    Fail, Res, Vault, archives,
     catalogue::{self, Change, Entry, Found},
     download::{self, Order},
     io,
@@ -16,9 +16,9 @@ use crate::{
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use respaldo_protocol::{Backup, Disk, Finish, Trashed, TrashedBy, account, fingerprint, public, valid_name, warn};
 use serde::Deserialize;
@@ -58,6 +58,10 @@ fn router() -> Router<Arc<Vault>> {
         .route("/{app}/space", get(show_space))
         .route("/{app}/find", get(find))
         .route("/{app}/versions", get(versions))
+        // An upload can have 10000 files.
+        .route("/{app}/uploads", get(list_uploads).post(start_upload).layer(DefaultBodyLimit::max(64 << 20)))
+        .route("/{app}/uploads/{id}", delete(remove_upload))
+        .route("/{app}/uploads/{id}/ticket", post(allow_upload))
         .route("/{app}/{number}/files", get(folder))
         .route("/{app}/{number}/compare/{other}", get(compare))
         .route("/{app}/{number}/ticket", post(order))
@@ -213,6 +217,29 @@ async fn show_space(State(vault): Shared, Path(app): Path<String>) -> Res<Json<V
         (StatusCode::INTERNAL_SERVER_ERROR, "restic could not measure the backups")
     })?;
     Ok(Json(json!({ "space": space, "notice": space.notice(), "backups": gains })))
+}
+
+async fn list_uploads(State(vault): Shared, Path(app): Path<String>) -> Res<Json<Vec<Value>>> {
+    archives::list(&vault, &app).await.map(Json)
+}
+
+async fn start_upload(
+    State(vault): Shared,
+    Path(app): Path<String>,
+    Json(order): Json<archives::Order>,
+) -> Res<Json<Value>> {
+    let id = whole(async move { archives::start(&vault, &app, order).await }).await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn remove_upload(State(vault): Shared, Path((app, id)): Path<(String, String)>) -> Res<StatusCode> {
+    whole(async move { archives::remove(&vault, &app, &id).await.map(|()| StatusCode::OK) }).await
+}
+
+/// The browser sends the pieces to `/-/uploads/<ticket>/<number>`.
+async fn allow_upload(State(vault): Shared, Path((app, id)): Path<(String, String)>) -> Res<Json<Value>> {
+    let ticket = archives::ticket(&vault, &app, &id).await?;
+    Ok(Json(json!({ "ticket": ticket })))
 }
 
 #[derive(Deserialize)]

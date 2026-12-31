@@ -22,7 +22,7 @@ A good answer is `200`. Any other one has a sentence in English as its body, whi
 | `POST /alex.site/12/keep` | | Also `unkeep`, `trash` and `untrash` |
 | `POST /alex.site/trust/alex.web-1` | | The owner has looked at the alarm about a copied key |
 
-Files of the backups. The vault keeps a list of them, which is ready a few minutes after a backup. Lists come in pages of 1000, and `skip` asks for the next one. `part` is `files` or the name of a database. Without it, a request is about all parts. Until the first list is ready the answer is `404`.
+Files of the backups. The vault keeps a list of them, which is ready a few minutes after a backup. Lists come in pages of 1000, and `skip` asks for the next one. `part` is `files` or the name of a database. Without it, a request is about all parts. The files of an upload can be in several parts, `files`, `files-2` and so on. Until the first list is ready the answer is `404`.
 
 | Request | Body | What it does |
 |---|---|---|
@@ -31,6 +31,22 @@ Files of the backups. The vault keeps a list of them, which is ready a few minut
 | `GET /alex.site/versions?machine=alex.web-1&path=/a.txt` | | Every version of one file, oldest first |
 | `GET /alex.site/12/compare/14` | | What is different between two backups of one machine: `change` is `added`, `removed` or `changed`, with the size `before` and `after` |
 | `POST /alex.site/12/ticket` | `{"format": "zip", "places": [{"part": "files", "path": "/home/alex/www"}]}` | Answers with a `ticket`. The browser downloads from `/-/files/<ticket>/<any name>` on the public address of the vault, until a day after its last request. An account can have 4 downloads at the same time and the server 8, more get `503`. The format is `zip`, `tar`, `file` for one file, or `view` to show one of at most 10 MB. A view is never run as a program: only common pictures are pictures, everything else is text. A name that is no text can only be downloaded with the folder that has it. In a ZIP its bytes are written like `%E9`, and `\` is `%5C` |
+
+Uploads. They go into the app `archives` of an account, which the vault makes with the first one.
+
+| Request | Body | What it does |
+|---|---|---|
+| `POST /alex.archives/uploads` | `{"label": "PS5", "files": [{"path": "games/a.pkg", "size": 5, "time_ms": 0}]}` | Begins an upload of at most 10000 files and answers with its `id`. An account can have 5 open ones. A path has at most 1000 bytes and 100 folders |
+| `GET /alex.archives/uploads` | | The open ones: `id`, `label`, `files`, `size`, how many `pieces` there are and how many have `arrived`, and the `problem` when the server cannot save them |
+| `POST /alex.archives/uploads/<id>/ticket` | | Answers with a `ticket` for the browser. It works until an hour after its last request |
+| `DELETE /alex.archives/uploads/<id>` | | Gives it up |
+
+The browser then talks to the vault itself, with the ticket:
+
+| Request | What it does |
+|---|---|
+| `GET /-/uploads/<ticket>` | `piece_size`, `first` (all pieces before it are saved), `here` (later ones that have arrived too) and `problem`. When the upload is complete, only the number of the `backup` |
+| `PUT /-/uploads/<ticket>/<number>` | One piece, with its SHA-256 in hex in the header `x-respaldo-body`. The pieces of all files are counted together, in the order of the files. Each file begins a new piece, and an empty file has none. `503` means that the server first has to save what it has: try the same piece again after a few seconds. The vault says that before it has read the piece, so a browser may only see a broken connection, and has to do the same then. `403` means that the ticket is too old |
 
 The answer of `GET /overview`, with times in milliseconds since 1970 and sizes in bytes:
 

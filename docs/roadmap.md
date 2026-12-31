@@ -2,7 +2,7 @@
 
 | Step | What | State |
 |---|---|---|
-| Engine | Signed requests, vault, backup, resume, restore, tight disk mode, registry of confirmed backups, signed backups, retention (7 daily, 4 weekly, 6 monthly), Keep, trash for 7 days, limits and a reserve on the disk, copied-key alarm, MySQL, PostgreSQL and SQLite, schedule through cron, `.respaldoignore`, `status`, `doctor`, linking with a code or a token, signed answers, schedules and settings from outside, file list, search, download | Works, tested end to end |
+| Engine | Signed requests, vault, backup, resume, restore, tight disk mode, registry of confirmed backups, signed backups, retention (7 daily, 4 weekly, 6 monthly), Keep, trash for 7 days, limits and a reserve on the disk, copied-key alarm, MySQL, PostgreSQL and SQLite, schedule through cron, `.respaldoignore`, `status`, `doctor`, linking with a code or a token, signed answers, schedules and settings from outside, file list, search, download, uploads | Works, tested end to end |
 | Design | Every screen and element, before any interface code | Chosen, see [design](design) |
 | Accounts | Accounts, invitations by link, two-factor sign-in | Next |
 | Agent | Setup in the terminal, detection of Laravel, WordPress, Node and cPanel, self-update | |

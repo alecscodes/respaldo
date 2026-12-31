@@ -1,13 +1,13 @@
 //! The commands that work with backups.
 
 use crate::{
-    config::{Config, FILES, Identity, private_dir, write_private},
+    config::{Config, Identity, private_dir, write_private},
     link::{Confirmed, Link, Socket},
     restic::{Space, Stop, command, space, spawn, wait},
     schedule,
 };
 use anyhow::{Context, Result, bail, ensure};
-use respaldo_protocol::{Access, Backup, Clock, Finish, say, size, valid_id, valid_label, warn};
+use respaldo_protocol::{Access, Backup, Clock, FILES, Finish, is_files, say, size, valid_id, valid_label, warn};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -361,7 +361,7 @@ pub async fn restore(
     let space = space(config)?;
     for (part, snapshot) in parts {
         // The files get their old paths below the target, and the databases a folder of their own.
-        let target = if part == FILES { target.clone() } else { target.join("respaldo-databases") };
+        let target = if is_files(&part) { target.clone() } else { target.join("respaldo-databases") };
         let mut command = command(config, app, &socket, &config.id(name))?;
         command.args(["restore", "--no-lock"]).args(space.options()).arg("--target").arg(target);
         command.args(only.iter().map(|o| format!("--include={o}"))).arg("--").arg(snapshot);

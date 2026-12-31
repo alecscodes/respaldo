@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
 use reqwest::Url;
-use respaldo_protocol::{Clock, Plan, Schedule, account, public, valid_id, valid_name};
+use respaldo_protocol::{Clock, Plan, Schedule, account, is_files, public, valid_id, valid_name};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -14,9 +14,6 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
-
-/// The name of the part of a backup that holds the `paths`. The other parts are databases.
-pub const FILES: &str = "files";
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -255,7 +252,7 @@ pub fn load(path: &Path) -> Result<Config> {
             ensure!(path.is_absolute(), "{name}: {} has to be a full path", path.display());
         }
         for (database, settings) in &mut app.databases {
-            let free = database != FILES && valid_name(database);
+            let free = !is_files(database) && valid_name(database);
             ensure!(free, "{name}: {database:?} is not a valid name for a database: use a-z, 0-9 and dashes");
             if let Some(file) = settings.secret_mut() {
                 *file = folder.join(&*file);
