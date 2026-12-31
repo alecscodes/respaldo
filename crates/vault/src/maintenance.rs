@@ -37,7 +37,8 @@ pub fn clean_now(vault: &Arc<Vault>, app: &str) {
 
 /// What the owner should know now, if anything.
 pub async fn notice(vault: &Vault, app: &str) -> Option<String> {
-    space::measure(vault, app).await.ok()?.notice()
+    let space = space::measure(vault, app).await.ok().and_then(|space| space.notice());
+    [vault.registry.notice(app).await, space].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"))
 }
 
 async fn clean(vault: &Vault, app: &str, passed: Duration) {
@@ -45,6 +46,9 @@ async fn clean(vault: &Vault, app: &str, passed: Duration) {
     let _turn = vault.cleaning.lock().await;
     if let Err(e) = make_room(vault, app, passed).await {
         warn(format!("{app}: cannot clean up, trying again in an hour: {e:#}"));
+    }
+    if let Some(notice) = vault.registry.notice(app).await {
+        warn(format!("{app}: {notice}"));
     }
     let space = match space::measure(vault, app).await {
         Ok(space) => space,

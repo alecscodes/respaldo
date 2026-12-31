@@ -52,6 +52,12 @@ curl -X POST --unix-socket <data>/admin/socket http://vault/site/12/trash
 
 The actions are `keep`, `unkeep`, `trash`, `untrash` and `delete`, which empties the trash of that one backup now instead of after 7 days. What comes back from the trash is marked Keep, because the policy would move it there again.
 
+**A copied key gives an alarm, not a refusal.** At the beginning a machine says which backup was its last. If the vault knows a later one, someone else used the key, or the machine was reinstalled. The backup goes on, because otherwise a thief could stop the backups of the owner. The alarm is in the log of the vault every hour and in the output of every backup, until the owner answers it:
+
+```bash
+curl -X POST --unix-socket <data>/admin/socket http://vault/site/trust/web-1
+```
+
 **A damaged or missing registry stops the vault.** Starting with an empty one would look as if there were no backups. The same goes for an app whose folder is not there. If the whole disk is not mounted, the vault starts, and answers that the app is not set up, never that there are no backups. When the disk is mounted later, the vault notices and stops, so that its supervisor starts it again with the right data.
 
 **The vault repairs the index after an interruption.** Restic saves its index every few minutes. When it is killed, the data of the last minutes is on the server, but restic does not know. In our measurements a backup killed at 10, 50 and 90% sent 2.9 GB for 1.5 GB of data. With the repair it sent 1.5 GB.

@@ -12,8 +12,8 @@ use axum::{
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
 use respaldo_protocol::{
-    Backup, Finish, H_BODY, H_MACHINE, H_NONCE, H_SIGNATURE, H_TIME, MAX_BODY, Signed, finish_path, now_ms, sha256_hex,
-    warn,
+    Backup, Begin, Finish, H_BODY, H_MACHINE, H_NONCE, H_SIGNATURE, H_TIME, MAX_BODY, Signed, finish_path, now_ms,
+    sha256_hex, warn,
 };
 use serde::Deserialize;
 use std::{
@@ -153,10 +153,10 @@ impl Link {
 
     /// Opens a run and returns the number that its backup gets. The server may first have to clean up after
     /// one that was cut short.
-    pub async fn begin(&self, app: &str) -> Result<u64> {
-        let start = Instant::now();
+    pub async fn begin(&self, app: &str, last: Vec<u64>) -> Result<u64> {
+        let (start, body) = (Instant::now(), serde_json::to_string(&Begin { last })?);
         loop {
-            let (status, answer) = self.ask(Method::POST, &format!("/{app}/run/begin"), String::new()).await?;
+            let (status, answer) = self.ask(Method::POST, &format!("/{app}/run/begin"), body.clone()).await?;
             if status != StatusCode::ACCEPTED {
                 return serde_json::from_slice(&answer).context("the server did not give the backup a number");
             }
@@ -252,7 +252,7 @@ mod tests {
             told: Once::new(),
         };
         let start = Instant::now();
-        let error = link.begin("site").await.unwrap_err().to_string();
+        let error = link.begin("site", vec![]).await.unwrap_err().to_string();
         assert!(error.starts_with("gave up after 20 minutes"), "{error}");
         assert!((1180..=1200).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
     }
