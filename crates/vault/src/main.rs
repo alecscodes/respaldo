@@ -38,6 +38,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
+    time::SystemTime,
 };
 use tokio::fs;
 
@@ -328,6 +329,10 @@ async fn route_machine(vault: &Arc<Vault>, request: &Parts, rest: &[&str], body:
             if fs::read_to_string(&path).await.ok().is_none_or(|last| last != text) {
                 vault.require_same_folder();
                 store::replace(&path, text.as_bytes()).await.map_err(io)?;
+            } else {
+                // The time of the file says when the machine was here, also after a restart.
+                let touch = std::fs::File::open(&path).and_then(|file| file.set_modified(SystemTime::now()));
+                touch.map_err(io)?;
             }
             let (mut plan, config) = (Plan::default(), vault.settings.now());
             for app in &config.machines.get(&caller.machine).ok_or(settings::NO_MACHINE)?.apps {

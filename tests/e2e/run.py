@@ -1105,6 +1105,14 @@ def panel(b):
     cron()
     report = machine()['report']['apps']['me.site']
     b.check(report['next'] == status()['next'] and report['paths'] == [b.home + '/data'], 'and the panel sees what the machine backs up, and when')
+    told = b.srv + '/state/me.m1.report'
+    os.utime(told, (1000, 1000)), b.check(machine()['reported_ms'] == 1_000_000, 'and how long ago cron ran there')
+    cron(), b.check(time.time() * 1000 - machine()['reported_ms'] < 60_000, 'also when nothing is different')
+    kit = b.owner('GET', 'me.site/kit')
+    b.check(kit['password'] == open(b.dir + '/secrets/passwords/me.site').read() and list(kit['trust']) == ['me.m1'], 'the owner can keep what opens the backups')
+    b.wait(lambda: all((x['size'] or 0) > 1 << 20 for x in b.owner('GET', 'me.site')), 'the panel sees how large each backup is')
+    sent = [x['added'] for x in b.owner('GET', 'me.site')]
+    b.check(sent[0] > 1 << 20 and sent[1] < 1 << 16, 'and that only the first one had to send everything')
     b.run('schedule', 'site', '03:00', '15:00')
     b.check(view()['backups']['choice']['at'] == ['03:00', '15:00'], 'the machine can change its schedule too')
     b.check('not a time' in b.run('schedule', 'site', '25:00', code=2).err, 'a wrong time is refused')
@@ -1120,6 +1128,7 @@ def panel(b):
     b.kill_vault(), write(b.srv + '/state/me.site.json', json.dumps(one_a_day)), b.start_vault()
     b.check(one_a_day['hold_ms'] == 0, 'nothing is held')
     keep_one = {'daily': 1, 'weekly': 0, 'monthly': 0}
+    b.check(b.owner('GET', 'me.site/preview?daily=1&weekly=0&monthly=0') == [1, 3], 'the owner sees first what a shorter retention removes')
     b.owner('PUT', 'me.site', choice(limit_mb=1, retention=keep_one))
     b.wait(lambda: [x['number'] for x in book()['backups'] if x['trashed']] == [1, 3], 'with a shorter retention and a low limit the older ones go to the trash')
     time.sleep(25)  # the vault deletes nothing in its first 20 seconds
@@ -1164,7 +1173,7 @@ def files(b):
     os.symlink('../../outside', data + 'www/link'), os.chmod(data + 'www/page.html', 0o640), os.utime(data + 'www/page.html', (1e9, 1e9)), write(data + 'gone.txt', 'x' * 1000)
     # Names that are no text, and one that a Windows program could take for a path.
     odd = os.fsencode(data) + b'odd/'
-    os.makedirs(odd)
+    os.makedirs(odd), os.makedirs(data + 'few'), [write(data + f'few/{n}', 'x' * n * 1000) for n in range(9)]
     for name in (b'caf\xe9', b'caf\xe8', b'..\\evil'):
         write(odd + name, name.hex())
     b.setup(apps=(('m1', 'site'),))
@@ -1184,7 +1193,7 @@ def files(b):
             return False  # the file is there, and its tables not yet
     b.wait(lambda: ready(2), 'the list of files is made after the backup')
     names = lambda number, path: [x['name'] for x in query(f'{number}/files', path=path)]
-    b.check(names(1, data[:-1]) == ['empty', 'odd', 'www', 'big.bin', 'gone.txt'] and names(2, data[:-1]) == ['empty', 'odd', 'www', 'big.bin', 'new.txt'], 'each backup shows its own files')
+    b.check(names(1, data[:-1]) == ['empty', 'few', 'odd', 'www', 'big.bin', 'gone.txt'] and names(2, data[:-1]) == ['empty', 'few', 'odd', 'www', 'big.bin', 'new.txt'], 'each backup shows its own files')
     b.check(names(1, data + 'www') == ['ăî 日', 'link', 'page.html'], 'names in every language are right')
     b.check([(x['name'], x['versions'], x['size']) for x in query('find', text='B_C')] == [('a%b_c.txt', 2, 5)], 'a search goes through all backups')
     b.check([x['size'] for x in query('versions', machine='me.m1', path=data + 'www/ăî 日/a%b_c.txt')] == [3, 5], 'a file shows its versions')
@@ -1226,6 +1235,10 @@ def files(b):
     archive = zipfile.ZipFile(io.BytesIO(get('zip', data + 'www', data + 'www/page.html', data + 'big.bin', data + 'big.bin').content))
     b.check(archive.getinfo('www/page.html').date_time == (2001, 9, 9, 1, 46, 40), 'also with times')
     b.check(archive.testzip() is None and archive.read('big.bin') == whole and archive.read('www/ăî 日/a%b_c.txt') == b'one' and 'www/ăî 日/' in archive.namelist(), 'or a ZIP')
+    archive = tarfile.open(fileobj=io.BytesIO(get('tar', *(data + f'few/{n}' for n in range(2, 8)), data + 'gone.txt').content))
+    b.check([(x.name, x.size) for x in archive] == [('gone.txt', 1000), *((f'few/{n}', n * 1000) for n in range(2, 8))], 'many files of a folder come at once, and nothing else from it')
+    archive = zipfile.ZipFile(io.BytesIO(get('zip', *(data + f'few/{n}' for n in range(2, 8))).content))
+    b.check(archive.namelist() == [str(n) for n in range(2, 8)], 'without a folder that they all share')
     dump = get('tar', '/shop.sqlite', part='shop')
     b.check(b'SQLite format 3' in dump.content, 'a database is downloaded too')
 

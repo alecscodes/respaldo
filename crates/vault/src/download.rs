@@ -17,7 +17,7 @@ use axum::{
 use respaldo_protocol::{account, sha256_hex, warn};
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{self, Read, Write},
     os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
@@ -72,8 +72,16 @@ struct Ticket {
     app: String,
     number: u64,
     format: Format,
-    /// The snapshot, the path in it, and what is there.
-    items: Vec<(String, String, Entry)>,
+    items: Vec<Item>,
+}
+
+#[derive(Clone)]
+struct Item {
+    snapshot: String,
+    path: String,
+    entry: Entry,
+    /// Of this folder only these files are wanted.
+    only: Option<HashSet<PathBuf>>,
 }
 
 pub struct Downloads {
@@ -133,23 +141,52 @@ pub async fn order(vault: &Vault, app: &str, number: u64, Order { format, places
             if path.contains(char::REPLACEMENT_CHARACTER) {
                 return Err((StatusCode::BAD_REQUEST, "this name is not text. Download the folder that has it"));
             }
-            items.push((parts.get(&entry.part).ok_or(crate::BAD_REQUEST)?.clone(), path.clone(), entry));
+            let snapshot = parts.get(&entry.part).ok_or(crate::BAD_REQUEST)?.clone();
+            items.push(Item { snapshot, path: path.clone(), entry, only: None });
         }
     }
     // What is in a folder that was chosen too comes with that folder.
-    let folders: HashSet<_> = items.iter().map(|(snapshot, path, _)| (snapshot.clone(), PathBuf::from(path))).collect();
+    let folders: HashSet<_> = items.iter().map(|item| (item.snapshot.clone(), PathBuf::from(&item.path))).collect();
     let mut seen = HashSet::new();
-    items.retain(|(snapshot, path, _)| {
+    items.retain(|Item { snapshot, path, .. }| {
         let inside = Path::new(path).ancestors().skip(1).any(|up| folders.contains(&(snapshot.clone(), up.into())));
         !inside && seen.insert((snapshot.clone(), path.clone()))
     });
     match (format, &items[..]) {
-        (Format::Tar | Format::Zip, [_, ..]) => {}
-        (Format::View, [(_, _, entry)]) if entry.size > MOST_SHOWN => return Err(TOO_LARGE),
-        (Format::View | Format::File, [(_, _, entry)]) if entry.kind == "file" => {}
+        (Format::Tar | Format::Zip, [_, ..]) => items = together(vault, app, number, items).await?,
+        (Format::View, [Item { entry, .. }]) if entry.size > MOST_SHOWN => return Err(TOO_LARGE),
+        (Format::View | Format::File, [Item { entry, .. }]) if entry.kind == "file" => {}
         _ => return Err(crate::BAD_REQUEST),
     }
     Ok(vault.downloads.tickets.give(app, Ticket { app: app.into(), number, format, items }))
+}
+
+/// Restic takes half a second to begin with each file. So when many files of a folder are wanted, it reads the whole
+/// folder, unless most of that would be for nothing.
+async fn together(vault: &Vault, app: &str, number: u64, items: Vec<Item>) -> Res<Vec<Item>> {
+    const FEW: usize = 4;
+    const LITTLE: u64 = 64 << 20;
+    let mut groups = BTreeMap::<_, Vec<Item>>::new();
+    for item in items {
+        // A folder comes alone.
+        let own = (item.entry.kind == "dir").then(|| item.path.clone());
+        groups.entry((item.snapshot.clone(), item.entry.folder.clone(), own)).or_default().push(item);
+    }
+    let mut done = vec![];
+    for ((snapshot, folder, _), files) in groups {
+        if files.len() > FEW {
+            let (part, path) = (files[0].entry.part.clone(), folder.clone());
+            let all = catalogue::ask(vault, app, move |db| catalogue::weight(db, number, &part, &path)).await?;
+            let wanted: u64 = files.iter().map(|file| file.entry.size).sum();
+            if all / 4 <= wanted.max(LITTLE) {
+                let only = Some(files.iter().map(|file| file.path.clone().into()).collect());
+                done.push(Item { snapshot, path: folder, entry: files[0].entry.clone(), only });
+                continue;
+            }
+        }
+        done.extend(files);
+    }
+    Ok(done)
 }
 
 /// The answer to the browser. Whatever is in the file, it cannot do anything there: no scripts, no access to the
@@ -160,7 +197,7 @@ pub async fn serve(vault: &Arc<Vault>, ticket: &str, headers: &HeaderMap) -> Res
     let reading = vault.read_soon(&ticket.app, Duration::from_secs(20)).await?;
     let short = ticket.app.rsplit('.').next().expect("a name");
     let Ticket { number, format, ref items, .. } = ticket;
-    let first = &items[0].2;
+    let first = &items[0].entry;
     let (name, kind) = match format {
         Format::View => (first.name.clone(), shown_as(&first.name)),
         Format::File => (first.name.clone(), "application/octet-stream"),
@@ -189,7 +226,10 @@ pub async fn serve(vault: &Arc<Vault>, ticket: &str, headers: &HeaderMap) -> Res
         answer = answer
             .header(header::CONTENT_LENGTH, range.end - range.start)
             .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::ETAG, format!("\"{}\"", sha256_hex(format!("{}{}", items[0].0, items[0].1).as_bytes())));
+            .header(
+                header::ETAG,
+                format!("\"{}\"", sha256_hex(format!("{}{}", items[0].snapshot, items[0].path).as_bytes())),
+            );
     }
     let (sender, receiver) = mpsc::channel(4);
     let vault = vault.clone();
@@ -295,7 +335,7 @@ fn send_file(
     mut skip: Skip,
     mut output: impl Write,
 ) -> anyhow::Result<()> {
-    let (snapshot, path, entry) = &ticket.items[0];
+    let Item { snapshot, path, entry, .. } = &ticket.items[0];
     let mut dump = Dump::start(vault, &ticket.app, &[snapshot, path])?;
     // Restic always starts at the beginning.
     io::copy(&mut (&mut dump.1).take(range.start), &mut skip)?;
@@ -366,16 +406,19 @@ fn send_archive(vault: &Vault, ticket: &Ticket, output: impl Write) -> anyhow::R
         _ => Archive::Zip(Box::new(zip::ZipWriter::new_stream(output))),
     };
     let place = |path: &Path| path.strip_prefix("/").unwrap_or(path).to_path_buf();
-    let folders = ticket.items.iter().map(|(_, path, _)| place(path.as_ref()).parent().map(Path::to_path_buf));
+    let folders = ticket.items.iter().map(|Item { path, only, .. }| match only {
+        Some(_) => Some(place(path.as_ref())),
+        None => place(path.as_ref()).parent().map(Path::to_path_buf),
+    });
     // The same folder can be in several parts of a backup.
     let mut added = HashSet::new();
     let common = folders.flatten().reduce(|a, b| common(&a, &b)).context("nothing was chosen")?;
-    for (snapshot, path, entry) in &ticket.items {
+    for Item { snapshot, path, entry, only } in &ticket.items {
         let start = place(path.as_ref());
         let mut header = tar::Header::new_gnu();
         header.set_mode(entry.mode);
         header.set_mtime(u64::try_from(entry.time_ms / 1000).unwrap_or(0));
-        if entry.kind == "file" {
+        if entry.kind == "file" && only.is_none() {
             header.set_size(entry.size);
             let mut dump = Dump::start(vault, &ticket.app, &[snapshot, path])?;
             let mut content = Counted(&mut dump.1, 0);
@@ -387,7 +430,7 @@ fn send_archive(vault: &Vault, ticket: &Ticket, output: impl Write) -> anyhow::R
         header.set_size(0);
         header.set_entry_type(tar::EntryType::Directory);
         let name = start.strip_prefix(&common)?;
-        if !name.as_os_str().is_empty() && added.insert(name.to_path_buf()) {
+        if only.is_none() && !name.as_os_str().is_empty() && added.insert(name.to_path_buf()) {
             archive.add(&mut header, name, None, io::empty())?;
         }
         let mut dump = Dump::start(vault, &ticket.app, &["--archive", "tar", snapshot, path])?;
@@ -398,6 +441,9 @@ fn send_archive(vault: &Vault, ticket: &Ticket, output: impl Write) -> anyhow::R
                 continue; // a device or a socket means nothing in an archive
             }
             let inside = place(&file.path()?);
+            if only.as_ref().is_some_and(|only| !only.contains(&Path::new("/").join(&inside))) {
+                continue;
+            }
             let inside = inside.strip_prefix(&common)?;
             if kind.is_dir() && !added.insert(inside.to_path_buf()) {
                 continue;

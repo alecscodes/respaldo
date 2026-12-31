@@ -10,6 +10,7 @@ use crate::{
     maintenance, offsite,
     registry::{Book, Choice, sure},
     report_path,
+    retention::{Policy, surplus},
     settings::{Config, NO_APP, NO_MACHINE},
     space,
 };
@@ -20,10 +21,12 @@ use axum::{
     http::StatusCode,
     routing::{delete, get, post, put},
 };
-use respaldo_protocol::{Backup, Disk, Finish, Trashed, TrashedBy, account, fingerprint, public, valid_name, warn};
+use respaldo_protocol::{
+    Access, Backup, Disk, Finish, Trashed, TrashedBy, account, fingerprint, public, valid_name, warn,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::DirBuilderExt, path, sync::Arc};
+use std::{fs, os::unix::fs::DirBuilderExt, path, sync::Arc, time::UNIX_EPOCH};
 use tokio::net::UnixListener;
 
 type Shared = State<Arc<Vault>>;
@@ -59,6 +62,8 @@ fn router() -> Router<Arc<Vault>> {
         .route("/{app}/back", post(bring_back))
         .route("/{app}/accept", post(accept))
         .route("/{app}/now", post(back_up_now))
+        .route("/{app}/kit", get(show_app_kit))
+        .route("/{app}/preview", get(preview))
         .route("/{app}/space", get(show_space))
         .route("/{app}/find", get(find))
         .route("/{app}/versions", get(versions))
@@ -96,7 +101,7 @@ async fn overview(State(vault): Shared, Query(filter): Query<Filter>) -> Res<Jso
             let mut live = book.backups.iter().filter(|backup| backup.trashed.is_none());
             json!({
                 "count": live.clone().count(), "last": live.next_back().map(show),
-                "choice": book.choice, "removed_ms": book.removed.then_some(book.removed_ms), "asked": book.asked,
+                "choice": book.choice, "removed_ms": book.removed.then_some(book.removed_ms), "asked": book.asked, "suspects": book.suspects,
             })
         };
         // An app without a book is being deleted at this moment.
@@ -107,13 +112,15 @@ async fn overview(State(vault): Shared, Query(filter): Query<Filter>) -> Res<Jso
     }
     let mut machines = vec![];
     for (id, machine) in config.machines.iter().filter(|(id, _)| wanted(id)) {
-        let report = fs::read(report_path(&vault.data, id)).ok();
-        let report: Option<Value> = report.and_then(|text| serde_json::from_slice(&text).ok());
+        let path = report_path(&vault.data, id);
+        let report: Option<Value> = fs::read(&path).ok().and_then(|text| serde_json::from_slice(&text).ok());
+        let reported = fs::metadata(&path).and_then(|file| file.modified()).ok();
+        let reported_ms = reported.and_then(|time| Some(time.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64));
         let seen_ms = vault.seen.lock().expect("seen").get(id).copied();
         let fingerprint = fingerprint(&machine.public);
         machines.push(json!({
             "id": id, "apps": machine.apps, "revoked": machine.revoked, "public": machine.public,
-            "fingerprint": fingerprint, "seen_ms": seen_ms, "report": report,
+            "fingerprint": fingerprint, "seen_ms": seen_ms, "report": report, "reported_ms": reported_ms,
         }));
     }
     let disk = Disk::of(&vault.data).map_err(io)?;
@@ -135,7 +142,23 @@ fn show(backup: &Backup) -> Value {
 }
 
 async fn list(State(vault): Shared, Path(app): Path<String>) -> Res<Json<Vec<Value>>> {
-    vault.registry.read(&app, |book| book.backups.iter().map(show).collect()).await.map(Json)
+    let mut backups: Vec<Value> = vault.registry.read(&app, |book| book.backups.iter().map(show).collect()).await?;
+    let sizes = catalogue::ask(&vault, &app, catalogue::sizes).await.unwrap_or_default();
+    for backup in &mut backups {
+        let (size, added) = backup["number"].as_u64().and_then(|number| sizes.get(&number)).copied().unzip();
+        (backup["size"], backup["added"]) = (json!(size), json!(added));
+    }
+    Ok(Json(backups))
+}
+
+/// Everything that opens the backups of an app: its password, and the keys of the machines that signed them.
+async fn show_app_kit(State(vault): Shared, Path(app): Path<String>) -> Res<Json<Access>> {
+    link::access(&vault, &app).await.map(Json)
+}
+
+/// The backups that this policy would put into the trash, together with those it has there already.
+async fn preview(State(vault): Shared, Path(app): Path<String>, Query(policy): Query<Policy>) -> Res<Json<Vec<u64>>> {
+    vault.registry.read(&app, |book| surplus(&book.backups, policy)).await.map(Json)
 }
 
 /// How much an account may use in MB, or nothing for as much as there is.

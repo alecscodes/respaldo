@@ -17,6 +17,8 @@ A good answer is `200`. Any other one has a sentence in English as its body, whi
 | `PUT /alex.site` | `{"retention": {"daily": 7, "weekly": 4, "monthly": 6}, "limit_mb": 20000, "at": ["03:00"]}` | What the owner decides. `null` for the retention or the limit means that of the server. If less is kept than before, nothing is deleted early for 7 days |
 | `DELETE /alex.site` | | Closes the app to its machines. It is deleted after 7 days |
 | `POST /alex.site/back` | | Brings it back before that |
+| `GET /alex.site/kit` | | Everything that opens the backups of the app without this server: the `password` of its restic repository, and in `trust` the keys of the machines that signed them |
+| `GET /alex.site/preview?daily=7&weekly=4&monthly=6` | | The numbers of the backups that this retention puts into the trash, together with those that retention has put there already |
 | `POST /alex.site/now` | | Its machines make a backup the next time cron starts them, within 5 minutes |
 | `GET /alex.site/space` | | What is used, and what deleting each backup would free. Restic counts, so this can take a while |
 | `POST /alex.site/12/keep` | | Also `unkeep`, `trash` and `untrash` |
@@ -65,8 +67,8 @@ The answer of `GET /overview`, with times in milliseconds since 1970 and sizes i
   - `id` and `running`, the machine that makes a backup now
   - `space` with `used` and `limit`, or `null` while it was not measured yet
   - `notices`: what the owner should know, as `kind` (`disk-full`, `over-limit`, `near-limit`, `disk-low`, `copied-key`, `damaged`, `many-changes`) and `text`. The kind stays the same while the text may change
-  - `backups` with the `count` and the `last` of those that are not in the trash, the `choice` of the owner, the machines that were `asked` for a backup, and `removed_ms`, how long ago the app was removed
-- `machines`, each with `id`, `apps`, `revoked`, `public`, `fingerprint`, `seen_ms` (`null` when it was not heard since `started_ms`) and `report`, what it last said about itself:
+  - `backups` with the `count` and the `last` of those that are not in the trash, the `choice` of the owner, the machines that were `asked` for a backup, the `suspects` whose key may have been copied, each with the last backup of its own, and `removed_ms`, how long ago the app was removed
+- `machines`, each with `id`, `apps`, `revoked`, `public`, `fingerprint`, `seen_ms` (`null` when it was not heard since `started_ms`), `reported_ms`, when cron last ran there, also before a restart, and `report`, what it last said about itself:
   - `version`, `system`, and for each of its `apps` the `paths`, `exclude`, `databases`, the times `at`, `local` when they are set on the machine, `next`, `late` and `failures`. `next` is in seconds. A machine writes this itself, so the panel shows it as text and believes nothing in it
 
 Only on the socket of the owner:
