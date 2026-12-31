@@ -3,8 +3,10 @@
 
 use crate::{
     backup::local_time,
-    config::{App, Config},
+    config::{App, Config, PROGRAM},
+    cron,
     link::Link,
+    update,
 };
 use anyhow::{Context, Result, bail};
 use respaldo_protocol::{Clock, now_ms, sha256_hex, warn};
@@ -13,7 +15,6 @@ use std::{
     fs::{File, OpenOptions, TryLockError},
     io::Write,
     path::{Path, PathBuf},
-    process::ExitCode,
     time::{Duration, SystemTime},
 };
 use tokio::process::Command;
@@ -36,6 +37,9 @@ pub struct State {
     failures: usize,
     /// True until the last one ends.
     running: bool,
+    /// How much was in the last good one.
+    #[serde(default)]
+    pub bytes: Option<u64>,
 }
 
 impl State {
@@ -52,8 +56,8 @@ impl State {
         self.failures.saturating_sub(usize::from(running && self.running))
     }
 
-    pub fn done(config: &Config, app: &str) {
-        write(&Self::path(config, app), &Self { done: now(), ..Self::default() });
+    pub fn done(config: &Config, app: &str, bytes: u64) {
+        write(&Self::path(config, app), &Self { done: now(), bytes: Some(bytes), ..Self::default() });
     }
 }
 
@@ -159,20 +163,12 @@ fn last_tick(config: &Config) -> Option<Duration> {
 /// Says what to do when cron does not start `respaldo tick`. The times of the panel only arrive with it.
 pub fn check_cron(config: &Config) -> Result<()> {
     if last_tick(config).is_none_or(|passed| passed > Duration::from_secs(15 * 60)) {
-        bail!("it did not in the last 15 minutes. Run `crontab -e` and add this line:\n{}", cron_line(config)?);
+        bail!(
+            "it did not in the last 15 minutes. Run `crontab -e` and add this line:\n{}",
+            cron::line(&config.path, &config.state)
+        );
     }
     Ok(())
-}
-
-/// The line for `crontab -e`. Cron itself only knows the programs in `/usr/bin` and `/bin`, and the dump program
-/// of a database may be somewhere else.
-fn cron_line(config: &Config) -> Result<String> {
-    // In a crontab a percent sign ends the command.
-    let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''").replace('%', r"\%"));
-    let [program, config, problem] = [&std::env::current_exe()?, &config.path, &config.state.join("cron.log")]
-        .map(|path| quoted(&path.to_string_lossy()));
-    let programs = quoted(&std::env::var("PATH").unwrap_or_default());
-    Ok(format!("*/5 * * * * PATH={programs} {program} --config {config} tick >/dev/null 2>{problem}"))
 }
 
 /// What the panel decided when it was asked last. For the times when the server does not answer.
@@ -209,14 +205,25 @@ pub fn system() -> String {
     format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-pub async fn tick(mut config: Config) -> Result<ExitCode> {
-    let lock = File::create(tick_path(&config))?;
-    lock.set_modified(SystemTime::now())?;
+/// Nothing while cron makes backups.
+pub fn lock(config: &Config) -> Result<Option<File>> {
+    try_lock(&tick_path(config))
+}
+
+/// Nothing while somebody else has it. The system drops it when the process ends, whatever the reason.
+pub fn try_lock(path: &Path) -> Result<Option<File>> {
+    let lock = OpenOptions::new().create(true).append(true).open(path)?;
     match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(ExitCode::SUCCESS), // the last one is still working
-        Err(TryLockError::Error(e)) => return Err(e.into()),
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e.into()),
     }
+}
+
+pub async fn tick(mut config: Config) -> Result<()> {
+    File::create(tick_path(&config))?.set_modified(SystemTime::now())?;
+    let Some(_lock) = lock(&config)? else { return Ok(()) };
+    update::begin_tick(&config).await;
     match Link::new(&config)?.report(&report(&config)).await {
         Ok(mut plan) => {
             config.follow(&plan);
@@ -228,7 +235,7 @@ pub async fn tick(mut config: Config) -> Result<ExitCode> {
         Err(e) => warn(format!("respaldo: using the last known schedule, because {e:#}")),
     }
     let config = &config;
-    let mut failed = vec![];
+    let (mut failed, mut crashed) = (vec![], false);
     // One after the other, because this may be a small machine that others share.
     for (name, app) in &config.apps {
         let state = State::load(config, name);
@@ -238,28 +245,35 @@ pub async fn tick(mut config: Config) -> Result<ExitCode> {
         // Before the backup, so that one that takes the machine down is not tried again at once.
         let state = State { tried: now(), failures: state.failures + 1, running: true, ..state };
         write(&State::path(config, name), &state);
-        let mut log = open_log(&log_path(config))?;
-        writeln!(log, "{} {name}", local_time(now_ms()))?;
-        let mut backup = Command::new(std::env::current_exe()?);
+        let log = log(config, name)?;
+        let mut backup = Command::new(&*PROGRAM);
         backup.arg("--config").arg(&config.path).args(["now", name]).stdin(std::process::Stdio::null());
         let status = backup.stdout(log.try_clone()?).stderr(log).status().await?;
+        crashed |= !matches!(status.code(), Some(0 | 1 | 3));
         if !matches!(status.code(), Some(0 | 3)) {
             write(&State::path(config, name), &State { running: false, ..state });
             failed.push(name.as_str());
         }
     }
+    if !crashed {
+        update::end_tick(config);
+    }
     if !failed.is_empty() {
         bail!("the backup of {} failed. See {}", failed.join(", "), log_path(config).display());
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
-fn open_log(path: &Path) -> Result<File> {
+/// Adds a line to the log, and returns it for more.
+pub fn log(config: &Config, text: &str) -> Result<File> {
+    let path = &log_path(config);
     if std::fs::metadata(path).is_ok_and(|log| log.len() > MAX_LOG) {
         std::fs::rename(path, path.with_added_extension("old"))?;
     }
     let log = OpenOptions::new().create(true).append(true).open(path);
-    log.with_context(|| format!("cannot open {}", path.display()))
+    let mut log = log.with_context(|| format!("cannot open {}", path.display()))?;
+    writeln!(log, "{} {text}", local_time(now_ms()))?;
+    Ok(log)
 }
 
 #[cfg(test)]
@@ -286,6 +300,7 @@ mod tests {
         const ROME: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
         if std::env::var("TZ").as_deref() != Ok(ROME) {
             let name = "schedule::tests::it_runs_once_for_each_time_also_when_the_clock_changes";
+            let _alone = crate::restic::STARTING.lock().unwrap();
             let mut again = std::process::Command::new(std::env::current_exe().unwrap());
             let output = again.args([name, "--exact"]).env("TZ", ROME).output().unwrap();
             let text = String::from_utf8_lossy(&output.stdout);
@@ -327,7 +342,7 @@ mod tests {
     fn a_missed_backup_is_made_later_and_a_failed_one_is_tried_again() {
         let at = at(&["12:00"]);
         let noon = previous(&at, 0, 1_800_000_000).unwrap();
-        let state = |done, tried, failures| State { done, tried, failures, running: false };
+        let state = |done, tried, failures| State { done, tried, failures, ..State::default() };
         let day = 24 * HOUR;
         assert!(due(&at, false, 0, &State::default(), noon + 5 * HOUR), "the first one starts at once");
         assert!(due(&at, false, 0, &state(noon - 3 * day, 0, 0), noon + 5 * HOUR), "the machine was off");

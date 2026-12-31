@@ -1,10 +1,11 @@
 //! Databases go straight from their own dump program into restic: no temporary file, and no password
 //! on a command line, which other users of the machine can see.
 
+use crate::{config::PROGRAM, cron::quoted};
 use anyhow::{Context, Result, ensure};
 use respaldo_protocol::exactly;
 use rusqlite::{Connection, OpenFlags};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     io::{BufWriter, Write},
@@ -17,7 +18,7 @@ use tokio::process::Command;
 /// The name of the hidden command that prints an SQLite database.
 pub const DUMP_SQLITE: &str = "dump-sqlite";
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Database {
     /// MySQL and MariaDB.
@@ -48,10 +49,9 @@ impl Database {
         }
     }
 
-    pub fn secret_mut(&mut self) -> Option<&mut PathBuf> {
+    pub fn secret_mut(&mut self) -> Option<&mut Option<PathBuf>> {
         match self {
-            Self::Mysql { options_file, .. } => options_file.as_mut(),
-            Self::Postgres { password_file, .. } => password_file.as_mut(),
+            Self::Mysql { options_file: file, .. } | Self::Postgres { password_file: file, .. } => Some(file),
             Self::Sqlite { .. } => None,
         }
     }
@@ -59,6 +59,26 @@ impl Database {
     /// The name of its file in a backup.
     pub fn file_name(&self, name: &str) -> String {
         format!("{name}.{}", if matches!(self, Self::Sqlite { .. }) { "sqlite" } else { "sql" })
+    }
+
+    /// The commands that put a dump into a new database, so that the one in use stays as it is.
+    pub fn import(&self, dump: &Path) -> String {
+        let dump = quoted(&dump.to_string_lossy());
+        match self {
+            Self::Mysql { database, options_file } => {
+                let login = options_file.as_ref().map(|file| option("--defaults-file", file));
+                let mysql = words("mysql", login);
+                let create = quoted(&format!("CREATE DATABASE `{database}_restored`"));
+                format!("{mysql} --execute {create}\n{mysql} {} < {dump}", quoted(&format!("{database}_restored")))
+            }
+            Self::Postgres { database, host, port, user, password_file } => {
+                let password = password_file.as_ref().map(|file| option("PGPASSFILE", file));
+                let login = words("", login_options(host, port, user));
+                let (env, new) = (words("env", password), quoted(&format!("{database}_restored")));
+                format!("{env} createdb{login} {new}\n{env} psql{login} --dbname {new} --file {dump}")
+            }
+            Self::Sqlite { path } => format!("cp {dump} {}", quoted(&format!("{}.restored", path.display()))),
+        }
     }
 
     /// Reads everything but the data, to see that a dump would work.
@@ -93,27 +113,39 @@ impl Database {
             }
             Self::Postgres { database, host, port, user, password_file } => {
                 command.arg(find("pg_dump")?).arg("--no-password").arg(option("--dbname", database));
-                command.args(host.iter().map(|host| option("--host", host)));
-                command.args(port.iter().map(|port| option("--port", port.to_string())));
-                command.args(user.iter().map(|user| option("--username", user)));
+                command.args(login_options(host, port, user));
                 command.args(only_schema.then_some("--schema-only"));
                 if let Some(file) = password_file {
                     command.env("PGPASSFILE", file);
                 }
             }
             Self::Sqlite { path } => {
-                command.arg(std::env::current_exe()?).args([DUMP_SQLITE, "--"]).arg(path);
+                command.arg(&*PROGRAM).args([DUMP_SQLITE, "--"]).arg(path);
             }
         }
         Ok(())
     }
 
-    /// Patterns for the files of this database, because a copy made while the site writes can be damaged.
-    pub fn excludes(&self) -> Vec<String> {
+    /// Patterns for the files of this database, because a copy made while the site writes can be damaged. As restic
+    /// sees them from these paths, because links can lead to the same file in more than one way.
+    pub fn excludes(&self, paths: &[PathBuf]) -> Vec<String> {
         let Self::Sqlite { path } = self else { return vec![] };
-        let path = exactly(path);
-        ["", "-wal", "-shm", "-journal"].iter().map(|end| format!("{path}{end}")).collect()
+        let Ok(file) = path.canonicalize() else { return vec![] }; // then its dump fails too
+        let seen = |path: &PathBuf| Some(exactly(&path.join(file.strip_prefix(path.canonicalize().ok()?).ok()?)));
+        let files = paths.iter().filter_map(seen);
+        files.flat_map(|file| ["", "-wal", "-shm", "-journal"].map(|end| format!("{file}{end}"))).collect()
     }
+}
+
+fn login_options(host: &Option<String>, port: &Option<u16>, user: &Option<String>) -> Vec<OsString> {
+    let host = host.iter().map(|host| option("--host", host));
+    let port = port.iter().map(|port| option("--port", port.to_string()));
+    host.chain(port).chain(user.iter().map(|user| option("--username", user))).collect()
+}
+
+/// A command line for a shell.
+fn words(program: &str, options: impl IntoIterator<Item = OsString>) -> String {
+    options.into_iter().fold(program.into(), |line, option| format!("{line} {}", quoted(&option.to_string_lossy())))
 }
 
 fn option(name: &str, value: impl AsRef<std::ffi::OsStr>) -> OsString {
@@ -123,7 +155,7 @@ fn option(name: &str, value: impl AsRef<std::ffi::OsStr>) -> OsString {
 }
 
 /// With its full path, because restic would only say that the command failed.
-fn find(program: &str) -> Result<PathBuf> {
+pub fn find(program: &str) -> Result<PathBuf> {
     let folders = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&folders)
         .map(|folder| folder.join(program))

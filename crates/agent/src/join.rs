@@ -1,16 +1,18 @@
 //! `respaldo link` gives this machine to an account on a server.
 
 use crate::{
+    Output,
     config::{Identity, key_path, new_key, read_key, server_address},
     link::Link,
     schedule::system,
 };
 use anyhow::{Result, bail};
 use respaldo_protocol::{Greeting, Hello, fingerprint, public, say, valid_label};
-use std::{path::Path, process::ExitCode, time::Duration};
+use serde_json::json;
+use std::{path::Path, time::Duration};
 use tokio::time::sleep;
 
-pub async fn link(path: &Path, server: &str, token: Option<String>, again: bool) -> Result<ExitCode> {
+pub async fn link(path: &Path, server: &str, token: Option<String>, again: bool, json: bool) -> Result<Output> {
     let server = server_address(server)?;
     let mut identity = Identity::load(path)?.unwrap_or_default();
     // The old key works until the new one does. After an interruption the same new key goes on.
@@ -27,12 +29,14 @@ pub async fn link(path: &Path, server: &str, token: Option<String>, again: bool)
         match if shown.is_empty() { link.hello_soon(&hello).await? } else { link.hello(&hello).await? } {
             Greeting::Linked(linked) => break linked,
             Greeting::Code(code) if code != shown => {
-                say(format!(
+                let key = fingerprint(&public(&key));
+                let text = format!(
                     "\nOpen {server}/link in your browser, sign in, and type this code:\n\n    {}\n\nThe panel shows the \
                      key of this machine. It has to be the same as this one:\n\n    {}\n\nWaiting...",
                     readable_code(&code),
-                    fingerprint(&public(&key))
-                ));
+                    key
+                );
+                say(if json { json!({"code": readable_code(&code), "key": key}).to_string() } else { text });
                 shown = code;
             }
             Greeting::Code(_) => {}
@@ -48,8 +52,8 @@ pub async fn link(path: &Path, server: &str, token: Option<String>, again: bool)
     // If it stops between these two, the next try finds the new key and goes on.
     identity.save(path)?;
     std::fs::rename(&waiting, &current)?;
-    say(format!("This machine is now {} on {}", identity.machine, identity.server));
-    Ok(ExitCode::SUCCESS)
+    let text = format!("This machine is now {} on {}", identity.machine, identity.server);
+    Ok(Output::new(text, json!({"machine": identity.machine, "server": identity.server})))
 }
 
 /// In two halves. The panel accepts it with and without the dash.
