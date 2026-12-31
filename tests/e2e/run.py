@@ -4,11 +4,10 @@
 Root is only needed to prepare the test: a small disk, a memory limit and a separate user. Respaldo
 itself always runs as that user. Every scenario ends with an official `restic check --read-data`.
 """
-import hashlib, http.client, json, os, random, shutil, signal, stat, subprocess, sys, time
+import hashlib, http.client, json, os, random, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.environ.get('RESPALDO_BIN', ROOT + '/target/x86_64-unknown-linux-musl/release')
-BASE = os.environ.get('RESPALDO_WORK', '/tmp/respaldo-e2e')
 MB = 1 << 20
 USER = 1500
 
@@ -16,22 +15,23 @@ USER = 1500
 class Bench:
     """One vault and the machines that use it, in a folder of their own."""
 
-    def __init__(self, name, port, disk_mb=None):
+    def __init__(self, name, port):
         self.name, self.port, self.failed = name, port, 0
-        self.dir = f'{BASE}/{name}'
+        self.address = port  # where the machines find the vault
+        self.dir = tempfile.mkdtemp(prefix='respaldo-', dir=os.environ.get('RESPALDO_WORK'))
         self.home, self.srv = self.dir + '/home', self.dir + '/srv'
         self.vault = None
-        self.cleanup()
         os.makedirs(self.home), os.makedirs(self.srv)
-        os.chmod(BASE, 0o755)
+        os.chmod(self.dir, 0o755)
         # The test user may not be allowed into the folder of the project.
         self.bin = self.dir + '/bin'
         os.makedirs(self.bin)
         for program in (BIN + '/respaldo', BIN + '/respaldo-vault', ROOT + '/.bin/restic'):
             shutil.copy(program, self.bin)
-        if disk_mb:
-            image = self.dir + '/disk.img'
-            sh('truncate', '-s', f'{disk_mb}M', image), sh('mkfs.ext4', '-q', '-m0', image), sh('mount', '-o', 'loop', image, self.home)
+
+    def small_disk(self, folder, mb):
+        image = folder + '.img'
+        sh('truncate', '-s', f'{mb}M', image), sh('mkfs.ext4', '-q', '-m0', image), sh('mount', '-o', 'loop', image, folder)
 
     def check(self, passed, what):
         self.failed += not passed
@@ -43,8 +43,9 @@ class Bench:
     def cleanup(self):
         if self.vault:
             self.vault.kill(), self.vault.wait()
-        if os.path.ismount(self.home):
-            sh('umount', '-l', self.home)
+        for folder in (self.home, self.srv):
+            if os.path.ismount(folder):
+                sh('umount', '-l', folder)
         shutil.rmtree(self.dir, ignore_errors=True)
 
     # Machines
@@ -54,7 +55,7 @@ class Bench:
             if group:
                 group.enter()
             os.setgroups([]), os.setgid(USER), os.setuid(USER)
-        env = {'PATH': '/usr/bin:/bin', 'HOME': self.home, 'RESPALDO_RETRY_MINUTES': '2'}
+        env = {'PATH': '/usr/bin:/bin', 'HOME': self.home}
         return subprocess.Popen(args, preexec_fn=become, cwd=self.home, env=env, text=True, **options)
 
     def agent(self, *args, machine='m1', **options):
@@ -67,14 +68,14 @@ class Bench:
             raise SystemExit(f'[{self.name}] FAIL {args}: exit code {p.returncode}\n{p.out[-1500:]}{p.err[-1500:]}')
         return p
 
-    def setup(self, apps=(('m1', 'site'), ('m2', 'shop')), exclude=()):
+    def setup(self, apps=(('m1', 'site'), ('m2', 'shop')), exclude=(), init=True):
         machines, names = {}, {app for _, app in apps}
         for machine in dict(apps):
             folder = f'{self.home}/{machine}'
             os.makedirs(folder), os.chmod(folder, 0o700)
             mine = [app for m, app in apps if m == machine]
             with open(folder + '/config.toml', 'w') as f:
-                f.write(f'server = "http://127.0.0.1:{self.port}"\nmachine = "{machine}"\nstate_dir = "state"\n')
+                f.write(f'server = "http://127.0.0.1:{self.address}"\nmachine = "{machine}"\nstate_dir = "state"\n')
                 for app in mine:
                     f.write(f'[apps.{app}]\npaths = ["{self.home}/data"]\npassword_file = "password"\nexclude = {json.dumps(list(exclude))}\n')
             with open(folder + '/password', 'w') as f:
@@ -89,15 +90,42 @@ class Bench:
         with open(self.dir + '/vault.json', 'w') as f:
             json.dump({'machines': machines, 'apps': {a: {'password_file': self.dir + '/password'} for a in names}}, f)
         self.start_vault()
-        self.run('init', 'site')
+        if init:
+            self.run('init', 'site')
+
+    def ask(self, method, path, body=b'', machine='m1', key=None, at=None, nonce=None, sign=True, sent=None, signed_path=None, answer=True):
+        """One request as a machine would sign it, or not quite."""
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as Key
+        key = key or Key.from_private_bytes(bytes.fromhex(open(f'{self.home}/{machine}/machine.key').read()))
+        at, nonce, digest = str(at or int(time.time() * 1000)), nonce or os.urandom(16).hex(), hashlib.sha256(body).hexdigest()
+        message = b'respaldo-req-v1'
+        for part in (method, signed_path or path, machine, at, nonce, digest):
+            message += len(part.encode()).to_bytes(4, 'big') + part.encode()
+        headers = {'machine': machine, 'time': at, 'nonce': nonce, 'body': digest, 'signature': key.sign(message).hex()} if sign else {}
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        c.putrequest(method, path, skip_accept_encoding=True)
+        sent = body if sent is None else sent
+        for k, v in headers.items():
+            c.putheader('x-respaldo-' + k, v)
+        c.putheader('content-length', str(len(sent)))
+        c.endheaders(sent)
+        return c.getresponse().status if answer else c.close()
 
     # Vault
 
+    def vault_command(self):
+        return [self.bin + '/respaldo-vault', '--data', self.srv, '--config', self.dir + '/vault.json', '--listen', f'127.0.0.1:{self.port}', '--restic', self.bin + '/restic', '--accept-terms']
+
     def start_vault(self):
-        self.vault = subprocess.Popen(
-            [self.bin + '/respaldo-vault', '--data', self.srv, '--config', self.dir + '/vault.json', '--listen', f'127.0.0.1:{self.port}', '--restic', self.bin + '/restic', '--accept-terms'],
-            stdout=subprocess.PIPE, stderr=open(self.dir + '/vault.log', 'a'), text=True)
-        assert self.vault.stdout.readline().startswith('listening'), open(self.dir + '/vault.log').read()
+        limit = time.time() + 60
+        while True:
+            self.vault = subprocess.Popen(self.vault_command(), stdout=subprocess.PIPE, stderr=open(self.dir + '/vault.log', 'a'), text=True)
+            if self.vault.stdout.readline().startswith('listening'):
+                return
+            # A restic that the last vault started may still have to end.
+            log = open(self.dir + '/vault.log').read()
+            assert self.vault.wait() and log.rstrip().endswith('already uses ' + self.srv) and time.time() < limit, log
+            time.sleep(.2)
 
     def kill_vault(self):
         self.vault.kill(), self.vault.wait()
@@ -121,6 +149,50 @@ class Bench:
             time.sleep(.02)
 
 
+def leave_free(folder, mb):
+    sh('fallocate', '-l', str(shutil.disk_usage(folder).free - mb * MB), folder + '/filler')
+
+
+class Proxy:
+    """A connection between the machines and the vault that is slow, or loses answers."""
+
+    def __init__(self, bench, rate=None):
+        self.port, self.rate, self.lose, self.lost = bench.port, rate, None, threading.Event()
+        self.sent = 0  # bytes on the way to the vault
+        self.listener = socket.create_server(('127.0.0.1', 0))
+        bench.address = self.listener.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            machine, _ = self.listener.accept()
+            vault = socket.socket()
+            if vault.connect_ex(('127.0.0.1', self.port)):
+                machine.close()
+                continue
+            asked = []  # set once a request with `lose` in it has passed
+            threading.Thread(target=self.pump, args=(machine, vault, asked, True), daemon=True).start()
+            threading.Thread(target=self.pump, args=(vault, machine, asked, False), daemon=True).start()
+
+    def pump(self, source, target, asked, up):
+        try:
+            while data := source.recv(16384):
+                if up and self.lose and self.lose in data:
+                    asked.append(True)
+                if up:
+                    self.sent += len(data)
+                if up and self.rate:
+                    time.sleep(len(data) / self.rate)
+                if not up and asked:
+                    self.lost.set()
+                    continue
+                target.sendall(data)
+        except OSError:
+            pass
+        for end in (source, target):
+            end.close()
+
+
 class MemoryLimit:
     """A memory limit for one process tree, on either version of cgroups."""
 
@@ -133,6 +205,9 @@ class MemoryLimit:
         write(self.dir + ('/memory.max' if self.v2 else '/memory.limit_in_bytes'), size)
         if self.v2 and os.path.exists(self.dir + '/memory.swap.max'):
             write(self.dir + '/memory.swap.max', 0)
+
+    def remove(self):
+        os.rmdir(self.dir)
 
     def enter(self):
         write(self.dir + '/cgroup.procs', os.getpid())
@@ -175,23 +250,8 @@ def attack(b):
     """What someone without the right to do so might try."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as Key
     blob(b.home + '/data/f.bin', 20, 1), b.setup(), b.run('now', 'site')
-    before = b.stored()
-    keys = {m: Key.from_private_bytes(bytes.fromhex(open(f'{b.home}/{m}/machine.key').read())) for m in ('m1', 'm2')}
-
-    def ask(method, path, body=b'', machine='m1', key=None, at=None, nonce=None, sign=True, sent=None, signed_path=None):
-        at, nonce, digest = str(at or int(time.time() * 1000)), nonce or os.urandom(16).hex(), hashlib.sha256(body).hexdigest()
-        message = b'respaldo-req-v1'
-        for part in (method, signed_path or path, machine, at, nonce, digest):
-            message += len(part.encode()).to_bytes(4, 'big') + part.encode()
-        headers = {'machine': machine, 'time': at, 'nonce': nonce, 'body': digest, 'signature': (key or keys[machine]).sign(message).hex()} if sign else {}
-        c = http.client.HTTPConnection('127.0.0.1', b.port, timeout=10)
-        c.putrequest(method, path, skip_accept_encoding=True)
-        sent = body if sent is None else sent
-        for k, v in headers.items():
-            c.putheader('x-respaldo-' + k, v)
-        c.putheader('content-length', str(len(sent)))
-        c.endheaders(sent)
-        return c.getresponse().status
+    files = lambda: {path: entry for path, entry in manifest(b.srv + '/apps/site').items() if entry[-1]}
+    before, ask = files(), b.ask
 
     new = b'new data'
     name = hashlib.sha256(new).hexdigest()
@@ -200,12 +260,14 @@ def attack(b):
     now = int(time.time() * 1000)
     clean = hashlib.sha256(b'clean').hexdigest()
     b.check(ask('POST', f'/site/data/{name}', new) == 409, 'data without an open backup: refused')
+    b.check(ask('POST', f'/site/locks/{name}', new) == 409, 'a lock without an open backup: refused')
     b.check(ask('POST', '/site/run/begin') == 200, 'a backup can begin')
+    b.check(ask('POST', '/site/run/begin', at=now) == 425, 'an earlier request to begin arrives late: refused')
     for want, what, got in [
         (200, 'a correct request is accepted', ask('POST', f'/site/data/{name}', new)),
         (403, 'not signed', ask('GET', '/site/config', sign=False)),
         (403, 'signed with another key', ask('POST', f'/site/data/{name}', new, key=Key.generate())),
-        (403, 'unknown machine', ask('GET', '/site/config', machine='mx', key=keys['m1'])),
+        (403, 'unknown machine', ask('GET', '/site/config', machine='mx', key=Key.generate())),
         (403, 'machine 2 reads the app of machine 1', ask('GET', '/site/config', machine='m2')),
         (403, 'machine 2 writes to the app of machine 1', ask('POST', f'/site/data/{name}', new, machine='m2')),
         (403, 'machine 2 begins a backup of machine 1', ask('POST', '/site/run/begin', machine='m2')),
@@ -224,8 +286,16 @@ def attack(b):
         (400, 'a path with ..', ask('GET', '/site/data/../../vault.json')),
         (400, 'an encoded path', ask('GET', '/site/snapshots/%2e%2e%2fconfig')),
         (400, 'an app name with ..', ask('GET', '/../config')),
+        (403, 'a one-time number that is too long', ask('GET', '/site/config', nonce='a' * 5000)),
     ]:
         b.check(got == want, f'{what}: {got}')
+    for i in range(20):
+        piece = os.urandom(4 * MB)
+        ask('POST', f'/site/data/{hashlib.sha256(piece).hexdigest()}', piece, answer=False)
+    limit, uploads = time.time() + 10, lambda: os.listdir(b.srv + '/uploads')
+    while uploads() and time.time() < limit:
+        time.sleep(.1)
+    b.check(uploads() == [], 'machines that hang up during an upload leave no temporary files')
     same = dict(at=int(time.time() * 1000), nonce='ab' * 16)
     first, second = ask('GET', '/site/config', **same), ask('GET', '/site/config', **same)
     b.check((first, second) == (200, 403), f'the same request sent twice: {first}, then {second}')
@@ -238,7 +308,9 @@ def attack(b):
         b.check('can be read by other users' in r.err, f'the agent refuses a {file} that others can read')
         os.chmod(f'{b.home}/m1/{file}', 0o600)
     os.remove(f'{b.srv}/apps/site/data/{name[:2]}/{name}')
-    b.check(b.stored() == before, 'the original backup is untouched')
+    for path in files().keys() - before.keys():  # the uploads that arrived before the machine hung up
+        os.remove(f'{b.srv}/apps/site/{path}') if path.startswith('data/') else None
+    b.check(files() == before, 'the original backup is untouched')
 
 
 def killed(b):
@@ -249,9 +321,12 @@ def killed(b):
         p = b.agent('now', 'site', stderr=subprocess.DEVNULL)
         b.wait_stored(total * MB * percent // 100, p)
         early = p.poll() is None
-        p.kill(), p.wait(), time.sleep(.3)
-        left = subprocess.run(['pgrep', '-u', str(USER), '-f', f'{b.home}/'], capture_output=True, text=True).stdout.split()
-        b.check(early and not left, f'killed at {b.stored() // MB} of {total} MB, and nothing keeps running')
+        p.kill(), p.wait()
+        running = lambda: subprocess.run(['pgrep', '-u', str(USER), '-f', b.dir], capture_output=True).returncode == 0
+        limit = time.time() + 10
+        while running() and time.time() < limit:
+            time.sleep(.1)
+        b.check(early and not running(), f'killed at {b.stored() // MB} of {total} MB, and nothing keeps running')
     b.check(b.backups() == [], 'no false success after 3 kills')
     b.run('now', 'site')
     b.check(len(b.backups()) == 1, 'the next backup finishes')
@@ -260,16 +335,24 @@ def killed(b):
 
 def stopped(b):
     """The user presses Ctrl+C, or the system asks the backup to stop."""
+    proxy = Proxy(b)
     [blob(f'{b.home}/data/{i}.bin', 80, i) for i in range(5)], b.setup()
-    for s in (signal.SIGINT, signal.SIGTERM):
-        p = b.agent('now', 'site', stderr=subprocess.DEVNULL)
-        b.wait_stored(b.stored() + 100 * MB, p)
-        p.send_signal(s)
-        b.check(p.wait(20) == 1, f'{s.name}: stops with an error code')
-        b.check(os.listdir(b.srv + '/apps/site/locks') == [], f'{s.name}: leaves no lock')
+    for s, everyone in ((signal.SIGINT, False), (signal.SIGTERM, False), (signal.SIGINT, True)):
+        p = b.agent('now', 'site', stderr=subprocess.DEVNULL, start_new_session=True)
+        b.wait_stored(b.stored() + 60 * MB, p)
+        # In a terminal Ctrl+C reaches the agent and restic at the same moment.
+        os.killpg(p.pid, s) if everyone else p.send_signal(s)
+        what = s.name + (' from a terminal' if everyone else '')
+        b.check(p.wait(20) == 1, f'{what}: stops with an error code')
+        b.check(os.listdir(b.srv + '/apps/site/locks') == [], f'{what}: leaves no lock')
     b.check(b.backups() == [], 'no false success')
     b.run('now', 'site')
     b.check(b.stored() < 400 * MB * 1.1, f'sent {b.stored() // MB} MB in total for 400 MB of data')
+    proxy.lose = b'/run/finish'
+    p = b.agent('now', 'site', stderr=subprocess.PIPE)
+    b.check(proxy.lost.wait(30), 'the answer of the server is lost at the end')
+    p.send_signal(signal.SIGTERM)
+    b.check(p.wait(5) == 1 and 'before the server confirmed' in p.stderr.read(), 'it can still be stopped, and does not say that the backup is done')
 
 
 def server_dies(b):
@@ -282,16 +365,28 @@ def server_dies(b):
         b.kill_vault(), time.sleep(1.5), b.start_vault()
     b.check(p.wait() == 0, 'the backup finishes by itself')
     b.check(b.stored() < 900 * MB * 1.05, f'sent {b.stored() // MB} MB for 900 MB of data')
-    b.check(os.listdir(b.srv + '/uploads') == [], 'no temporary files are left')
+    b.kill_vault(), write(b.srv + '/state/site.run', '{"machine": "m1", "before": []}')
+    restic = b.bin + '/restic'
+    os.rename(restic, restic + '.real'), write(b.dir + '/slow', '')
+    write(restic, f'#!/bin/sh\n[ -e {b.dir}/slow ] && sleep 3\nexec {restic}.real "$@"\n'), os.chmod(restic, 0o755)
+    b.start_vault()
+    b.check(b.ask('POST', '/site/run/begin') == 202, 'after a backup that was cut short the vault cleans up')
+    time.sleep(.5), b.kill_vault()
+    second = subprocess.run(b.vault_command(), capture_output=True, text=True, timeout=10)
+    b.check(second.returncode == 1 and 'already uses' in second.stderr, 'a new vault waits until the restic of the dead one has ended')
+    b.start_vault()
+    b.check(b.ask('POST', '/site/run/begin') == 202, 'and cleans up again, because the first time did not finish')
+    os.remove(b.dir + '/slow'), b.run('now', 'site')
 
 
 def full_disk(b):
     """Almost no free space, 1 GB of memory, no root."""
     data = 1500
+    b.small_disk(b.home, 2700)
     [blob(f'{b.home}/data/{i}.bin', data // 10, i) for i in range(10)], b.setup()
-    free = lambda: os.statvfs(b.home).f_bavail * os.statvfs(b.home).f_frsize
+    free = lambda: shutil.disk_usage(b.home).free
     limit = MemoryLimit(b.name, 1 << 30)
-    sh('fallocate', '-l', str(free() - 80 * MB), b.home + '/filler')
+    leave_free(b.home, 80)
     for what in ('first backup', 'second backup'):
         start = low = free()
         t = time.time()
@@ -303,9 +398,47 @@ def full_disk(b):
         b.check(p.returncode == 0, f'{what} with {start // MB} MB free: {time.time() - t:.0f} s' + ('' if p.returncode == 0 else '\n' + out[-800:]))
         b.check(start - low < 70 * MB, f'temporary space: {(start - low) // MB} MB at most')
     b.check(limit.kills() == '0', 'never killed for using too much memory')
-    os.remove(b.home + '/filler'), sh('fallocate', '-l', str(free() - 40 * MB), b.home + '/filler')
+    limit.remove()
+    os.remove(b.home + '/filler'), leave_free(b.home, 40)
     r = b.run('now', 'site', code=1)
     b.check('at least 70 MB' in r.err, 'with 40 MB free it refuses, and says why')
+    os.remove(b.home + '/filler')
+    with open('/dev/full', 'w') as full:
+        b.check(b.agent('now', 'site', stdout=full, stderr=full).wait() == 0, 'a good backup counts as good, even if there is no space for the log')
+
+
+def full_server(b):
+    """The server runs out of space. The machine hears about it at once, and nothing is lost."""
+    b.small_disk(b.srv, 400)
+    blob(b.home + '/data/old.bin', 50, 1), b.setup(), b.run('now', 'site')
+    blob(b.home + '/data/new.bin', 200, 2)
+    leave_free(b.srv, 100)
+    t = time.time()
+    r = b.run('now', 'site', code=1)
+    b.check('the server is out of space' in r.err and time.time() - t < 30, f'it stops after {time.time() - t:.0f} s, and says why')
+    b.check(len(b.backups()) == 1, 'the earlier backup is still there')
+    os.remove(b.srv + '/filler')
+    b.run('now', 'site')
+    b.check(len(b.backups()) == 2, 'with more space the next backup works')
+    leave_free(b.srv, 3), b.ask('POST', '/site/run/begin')
+    answers = []
+    for size in range(2 * MB, 4 * MB, 64 << 10):  # one of them fails only with its last bytes
+        piece = os.urandom(size)
+        name = hashlib.sha256(piece).hexdigest()
+        path = f'{b.srv}/apps/site/data/{name[:2]}/{name}'
+        answers.append((b.ask('POST', f'/site/data/{name}', piece), os.path.exists(path) and os.path.getsize(path) == size))
+        os.path.exists(path) and os.remove(path)
+    b.check(set(answers) == {(200, True), (507, False)}, 'a piece is stored completely or refused, whatever the free space')
+    os.remove(b.srv + '/filler')
+
+
+def slow_connection(b):
+    """An upload of 800 kbit/s, where one piece takes longer than a minute."""
+    proxy = Proxy(b, rate=100_000)
+    blob(b.home + '/data/f.bin', 8, 1), b.setup()
+    t = time.time()
+    b.run('now', 'site')
+    b.check(time.time() - t > 70 and proxy.sent < 9 * MB, f'done in {time.time() - t:.0f} s, with {proxy.sent / MB:.1f} MB sent for 8 MB of data')
 
 
 def restore(b):
@@ -349,11 +482,22 @@ def rules(b):
     server = subprocess.run([b.bin + '/respaldo-vault', '--data', b.dir + '/x', '--config', '/dev/null'], capture_output=True, text=True)
     b.check('--accept-terms' in server.stderr and server.returncode == 1 and not os.path.exists(b.dir + '/x'), 'the vault does not start until the terms are accepted')
     [blob(f'{b.home}/data/{i}.bin', 60, i) for i in range(5)]
-    b.setup(apps=(('m1', 'site'), ('m2', 'site')))
+    b.setup(apps=(('m1', 'site'), ('m2', 'site')), init=False)
+    b.check(b.ask('POST', '/site/') == 200 and b.ask('POST', '/site/', machine='m2') == 409, 'while one machine creates an app, another one cannot')
+    b.ask('POST', f"/site/keys/{hashlib.sha256(b'key').hexdigest()}", b'key')  # and then it was interrupted
+    both = [b.agent('init', 'site', machine=m, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for m in ('m1', 'm2')]
+    b.check([p.wait() for p in both] == [0, 1], 'of two machines that create it at once, one succeeds')
+    b.check(len(os.listdir(b.srv + '/apps/site/keys')) == 1 and b.restic('cat', 'config').returncode == 0, 'the app can be opened')
+    second = subprocess.run(b.vault_command(), capture_output=True, text=True, timeout=10)
+    b.check(second.returncode == 1 and 'already uses' in second.stderr, 'a second vault on the same folder does not start')
     p = b.agent('now', 'site', stderr=subprocess.DEVNULL)
     b.wait_stored(50 * MB, p)
+    p.send_signal(signal.SIGSTOP)  # so that it cannot end during the next checks
     b.check('already running' in b.run('now', 'site', code=1).err, 'a second backup on the same machine is refused')
     b.check('another machine' in b.run('now', 'site', code=1, machine='m2').err, 'a second machine has to wait')
+    b.kill_vault(), b.start_vault()
+    b.check('another machine' in b.run('now', 'site', code=1, machine='m2').err, 'also after the vault restarts')
+    p.send_signal(signal.SIGCONT)
     b.check(p.wait() == 0, 'the first one is not disturbed')
     b.run('now', 'site', machine='m2')
     b.check(len(b.backups()) == 2, 'afterwards the second machine can go')
@@ -364,9 +508,15 @@ def rules(b):
     p = b.agent('now', 'site', stderr=subprocess.PIPE)
     time.sleep(2), b.start_vault()
     b.check(p.wait() == 3, 'a backup waits for a server that is restarting')
+    blob(b.home + '/data/more.bin', 200, 9)
+    p, start = b.agent('now', 'site', stderr=subprocess.PIPE), b.stored()
+    b.wait_stored(start + 30 * MB, p)
+    b.kill_vault(), write(b.srv + '/state/site.run', '{"machine": "m2", "before": []}'), b.start_vault()
+    b.check(p.wait(60) == 1 and 'another machine' in p.stderr.read(), 'a machine that was silent for too long and lost its turn stops at once, and says why')
+    b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, full_disk, restore, rules)}
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, full_disk, full_server, slow_connection, restore, rules)}
 
 
 def main():
@@ -375,7 +525,7 @@ def main():
         jobs = [subprocess.Popen([sys.executable, __file__, n]) for n in names]
         sys.exit(any([j.wait() for j in jobs]))
     name = names[0]
-    b = Bench(name, 9100 + list(SCENARIOS).index(name), disk_mb=2700 if name == 'full-disk' else None)
+    b = Bench(name, 9100 + list(SCENARIOS).index(name))
     try:
         SCENARIOS[name](b)
         b.verify()
