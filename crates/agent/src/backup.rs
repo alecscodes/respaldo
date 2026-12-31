@@ -11,7 +11,8 @@ use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     fs::{File, TryLockError},
-    path::Path,
+    io::Write,
+    path::{Path, PathBuf},
     process::{ExitCode, Stdio},
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -57,7 +58,8 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
     let _lock = lock(config, name)?;
     let space = space(config)?;
     let link = Link::new(config)?;
-    let number = link.begin(name).await?;
+    let last = Last::load(config, name);
+    let number = link.begin(name, last.numbers.clone()).await?;
 
     let (socket, mut stop) = (Socket::open(link.clone(), &config.state)?, Stop::listen()?);
     let mut command = command(config, app, &socket, name)?;
@@ -95,10 +97,13 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
         label: label.map(String::from),
         warnings,
     };
+    // Written down before the server confirms it, so that a lost answer does not look like a copied key.
+    last.save([&last.numbers[..], &[number]].concat());
     let Confirmed { notice } = tokio::select! {
         confirmed = link.finish(name, &finish) => confirmed?,
         () = stop.requested() => bail!("stopped before the server confirmed the backup"),
     };
+    last.save(vec![number]);
     if json {
         let result = serde_json::json!({
             "app": name,
@@ -127,6 +132,35 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
         warn(format!("respaldo: {notice}"));
     }
     Ok(if warnings { ExitCode::from(INCOMPLETE as u8) } else { ExitCode::SUCCESS })
+}
+
+/// The last backup of this machine. If the server knows a later one, someone else has the key.
+struct Last {
+    path: PathBuf,
+    numbers: Vec<u64>,
+}
+
+impl Last {
+    /// Empty when it is missing or damaged. That gives a false alarm, but never stops a backup.
+    fn load(config: &Config, name: &str) -> Self {
+        let path = config.state.join(format!("{name}.last"));
+        let numbers = std::fs::read(&path).ok().and_then(|text| serde_json::from_slice(&text).ok());
+        Self { path, numbers: numbers.unwrap_or_default() }
+    }
+
+    fn save(&self, mut numbers: Vec<u64>) {
+        numbers.dedup();
+        let temporary = self.path.with_added_extension("new");
+        let text = serde_json::to_vec(&numbers).expect("plain data");
+        let written = File::create(&temporary).and_then(|mut file| {
+            file.write_all(&text)?;
+            file.sync_all()?; // after a power cut an old number would look like a copied key
+            std::fs::rename(&temporary, &self.path)
+        });
+        if let Err(e) = written {
+            warn(format!("respaldo: cannot write {}: {e}", self.path.display()));
+        }
+    }
 }
 
 /// What the machine said about a backup when it was complete.

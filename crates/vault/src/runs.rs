@@ -11,7 +11,7 @@ use axum::{
     body::{Body, to_bytes},
     http::StatusCode,
 };
-use respaldo_protocol::{Backup, Finish, PROOF_WINDOW_MS, Proof, now_ms, sha256_hex, warn};
+use respaldo_protocol::{Backup, Begin, Finish, PROOF_WINDOW_MS, Proof, now_ms, sha256_hex, warn};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -236,6 +236,16 @@ impl Runs {
     }
 }
 
+const BAD_REQUEST: Fail = (StatusCode::BAD_REQUEST, "bad request");
+
+async fn read_text(body: Body, caller: &Caller) -> Res<String> {
+    let body = to_bytes(body, 64 << 10).await.map_err(|_| BAD_REQUEST)?;
+    if sha256_hex(&body) != caller.body_hash {
+        return Err((StatusCode::BAD_REQUEST, "the content was damaged on the way"));
+    }
+    String::from_utf8(body.into()).map_err(|_| BAD_REQUEST)
+}
+
 pub async fn require_app(vault: &Vault, app: &str) -> Res<()> {
     if !fs::try_exists(vault.repo(app).join("config")).await.map_err(io)? {
         return Err((StatusCode::NOT_FOUND, "this app is not set up yet"));
@@ -244,7 +254,9 @@ pub async fn require_app(vault: &Vault, app: &str) -> Res<()> {
 }
 
 /// Returns the number of the backup when the machine may start, and nothing while the vault is still tidying up.
-pub async fn begin(vault: &Arc<Vault>, app: &str, Caller { machine, time_ms, .. }: &Caller) -> Res<Option<u64>> {
+pub async fn begin(vault: &Arc<Vault>, app: &str, caller: &Caller, body: Body) -> Res<Option<u64>> {
+    let Caller { machine, time_ms, .. } = caller;
+    let known: Begin = serde_json::from_str(&read_text(body, caller).await?).map_err(|_| BAD_REQUEST)?;
     require_app(vault, app).await?;
     space::require_reserve(vault)?;
     let _turn = vault.runs.turn.lock().await;
@@ -256,6 +268,8 @@ pub async fn begin(vault: &Arc<Vault>, app: &str, Caller { machine, time_ms, .. 
         Next::Start | Next::Tidy => {}
     }
     let give_number = |book: &mut Book| {
+        // Only an alarm. Refusing the backup would let a thief stop the backups of the owner.
+        book.check_last(machine, &known.last);
         book.next += 1;
         Ok(())
     };
@@ -308,12 +322,7 @@ pub async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<V
 
 /// The vault decides that a backup exists, not the machine: every part has to be here, and new.
 pub async fn finish(vault: &Vault, app: &str, caller: Caller, body: Body) -> Res<()> {
-    const BAD_REQUEST: Fail = (StatusCode::BAD_REQUEST, "bad request");
-    let body = to_bytes(body, 64 << 10).await.map_err(|_| BAD_REQUEST)?;
-    if sha256_hex(&body) != caller.body_hash {
-        return Err((StatusCode::BAD_REQUEST, "the content was damaged on the way"));
-    }
-    let body = String::from_utf8(body.into()).map_err(|_| BAD_REQUEST)?;
+    let body = read_text(body, &caller).await?;
     let Finish { number, parts, .. } = Finish::parse(&body).ok_or(BAD_REQUEST)?;
     let _turn = vault.runs.turn.lock().await;
     let marker = read_marker(&vault.data, app).map_err(io)?;

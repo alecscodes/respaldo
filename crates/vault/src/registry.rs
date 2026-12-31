@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use respaldo_protocol::{Backup, Finish, Trashed, TrashedBy};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -28,6 +28,11 @@ pub struct Book {
     /// cannot finish the run of another one.
     pub next: u64,
     pub backups: Vec<Backup>,
+    /// The last backup of each machine, also after it was deleted.
+    last: BTreeMap<String, u64>,
+    /// Machines whose key may be copied: the number of the backup that they did not know. It stays until
+    /// the owner has looked at it.
+    pub suspects: BTreeMap<String, u64>,
     /// Snapshots on disk that belong to no backup, and their age in milliseconds: from a run that was cut
     /// short, or from a backup that has left the trash.
     loose: HashMap<String, u64>,
@@ -35,13 +40,40 @@ pub struct Book {
 
 impl Default for Book {
     fn default() -> Self {
-        Self { version: VERSION, next: 1, backups: vec![], loose: HashMap::new() }
+        Self {
+            version: VERSION,
+            next: 1,
+            backups: vec![],
+            last: BTreeMap::new(),
+            suspects: BTreeMap::new(),
+            loose: HashMap::new(),
+        }
     }
 }
 
 impl Book {
     pub fn add(&mut self, backup: Backup) {
+        self.last.insert(backup.machine.clone(), backup.number);
         self.backups.push(backup);
+    }
+
+    /// A machine that does not know its last backup did not make it, or it was reinstalled.
+    pub fn check_last(&mut self, machine: &str, known: &[u64]) {
+        if let Some(last) = self.last.get(machine).filter(|last| !known.contains(last)) {
+            self.suspects.insert(machine.into(), *last);
+        }
+    }
+
+    /// What the owner should know about copied keys, if anything.
+    pub fn notice(&self) -> Option<String> {
+        let suspects: Vec<String> = self.suspects.iter().map(|(m, n)| format!("{m} (backup {n})")).collect();
+        (!suspects.is_empty()).then(|| {
+            format!(
+                "someone else may have the key of {}: the machine did not know the last backup made with it. If you \
+                 did not reinstall or restore the machine, give it a new key",
+                suspects.join(", ")
+            )
+        })
     }
 
     /// Moves to the trash what the policy no longer needs, and out of it what was there for 7 days. To
@@ -184,6 +216,10 @@ impl Registry {
         self.0.lock().await[app].next - 1
     }
 
+    pub async fn notice(&self, app: &str) -> Option<String> {
+        self.0.lock().await[app].notice()
+    }
+
     /// Writes the empty book of a new app. From then on a missing file means that something is wrong.
     pub async fn create(&self, data: &Path, app: &str) -> Res<()> {
         self.0.lock().await[app].save(data, app).await.map_err(io)
@@ -274,6 +310,19 @@ mod tests {
         assert_eq!(book.clean(Policy::default(), HOUR, on_disk, true), (vec![1], vec![1]));
         assert_eq!(book.expired(), [id(1)]);
         assert!(book.backups.iter().any(|b| b.number == 5));
+    }
+
+    #[test]
+    fn a_machine_that_does_not_know_its_last_backup_is_suspect() {
+        let mut book = book(3);
+        book.check_last("m1", &[3]);
+        book.check_last("m1", &[2, 3]); // the answer about 3 was lost
+        book.check_last("m2", &[]); // its first backup
+        assert_eq!(book.notice(), None);
+        book.backups.clear(); // deleted
+        book.check_last("m1", &[2]);
+        book.check_last("m2", &[]);
+        assert!(book.notice().unwrap().contains("the key of m1 (backup 3)"));
     }
 
     #[test]

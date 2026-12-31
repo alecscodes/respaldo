@@ -252,6 +252,9 @@ def blob(path, mb, seed):
             f.write(r.randbytes(MB))
 
 
+BEGIN = b'{"last": []}'
+
+
 def manifest(root):
     out = {}
     for folder, dirs, files in os.walk(root):
@@ -279,8 +282,8 @@ def attack(b):
     clean = hashlib.sha256(b'clean').hexdigest()
     b.check(ask('POST', f'/site/data/{name}', new) == 409, 'data without an open backup: refused')
     b.check(ask('POST', f'/site/locks/{name}', new) == 409, 'a lock without an open backup: refused')
-    b.check(ask('POST', '/site/run/begin') == 200, 'a backup can begin')
-    b.check(ask('POST', '/site/run/begin', at=now) == 425, 'an earlier request to begin arrives late: refused')
+    b.check(ask('POST', '/site/run/begin', BEGIN) == 200, 'a backup can begin')
+    b.check(ask('POST', '/site/run/begin', BEGIN, at=now) == 425, 'an earlier request to begin arrives late: refused')
     finish = lambda number=2, **parts: json.dumps({'number': number, 'parts': parts, 'label': None, 'warnings': False}).encode()
     arrived = hashlib.sha256(b'snapshot').hexdigest()
     ask('POST', f'/site/snapshots/{arrived}', b'snapshot')
@@ -291,7 +294,7 @@ def attack(b):
         (403, 'unknown machine', ask('GET', '/site/config', machine='mx', key=Key.generate())),
         (403, 'machine 2 reads the app of machine 1', ask('GET', '/site/config', machine='m2')),
         (403, 'machine 2 writes to the app of machine 1', ask('POST', f'/site/data/{name}', new, machine='m2')),
-        (403, 'machine 2 begins a backup of machine 1', ask('POST', '/site/run/begin', machine='m2')),
+        (403, 'machine 2 begins a backup of machine 1', ask('POST', '/site/run/begin', BEGIN, machine='m2')),
         (403, 'signature taken from another address', ask('GET', '/site/config', signed_path='/site/keys/')),
         (403, 'request from 10 minutes ago', ask('GET', '/site/config', at=now - 600_000)),
         (403, 'request from the future', ask('GET', '/site/config', at=now + 600_000)),
@@ -398,12 +401,12 @@ def server_dies(b):
     os.rename(restic, restic + '.real'), write(b.dir + '/slow', '')
     write(restic, f'#!/bin/sh\n[ -e {b.dir}/slow ] && sleep 3\nexec {restic}.real "$@"\n'), os.chmod(restic, 0o755)
     b.start_vault()
-    b.check(b.ask('POST', '/site/run/begin') == 202, 'after a backup that was cut short the vault cleans up')
+    b.check(b.ask('POST', '/site/run/begin', BEGIN) == 202, 'after a backup that was cut short the vault cleans up')
     time.sleep(.5), b.kill_vault()
     second = subprocess.run(b.vault_command(), capture_output=True, text=True, timeout=10)
     b.check(second.returncode == 1 and 'already uses' in second.stderr, 'a new vault waits until the restic of the dead one has ended')
     b.start_vault()
-    b.check(b.ask('POST', '/site/run/begin') == 202, 'and cleans up again, because the first time did not finish')
+    b.check(b.ask('POST', '/site/run/begin', BEGIN) == 202, 'and cleans up again, because the first time did not finish')
     os.remove(b.dir + '/slow'), b.run('now', 'site')
 
 
@@ -601,12 +604,39 @@ def space(b):
     r = b.run('now', 'site', code=1)
     b.check('takes no new backups' in r.err and shutil.disk_usage(b.srv).free > 80 * MB, 'a backup stops before it uses the space that the server needs for itself')
     os.remove(b.srv + '/filler'), leave_free(b.srv, 90)
-    b.check('takes no new backups' in b.run('now', 'site', code=1).err and b.ask('POST', '/site/run/begin') == 507, 'the next one is refused at the beginning')
+    b.check('takes no new backups' in b.run('now', 'site', code=1).err and b.ask('POST', '/site/run/begin', BEGIN) == 507, 'the next one is refused at the beginning')
     b.check(b.ask('POST', '/site/index/' + hashlib.sha256(b'x').hexdigest(), b'x') == 507, 'nothing else can fill the space that the server needs')
     b.kill_vault(), b.start_vault()
     b.wait(lambda: 'the disk of the server is full' in log(), 'and the owner is told')
     os.remove(b.srv + '/filler'), b.run('now', 'site')
     b.check(held()[0] == 4 and len(held()) == 2, 'with more space it works again')
+
+
+def copied_key(b):
+    """Someone took the key of a machine and makes backups with it."""
+    blob(b.home + '/data/f.bin', 5, 1), b.setup()
+    # Only this alarm: the disk of the computer that runs the tests may be almost full too.
+    alarm = lambda m='m1': ''.join(re.findall('the key of .*?[)]', json.loads(b.run('now', 'site', '--json', machine=m).out)['notice'] or ''))
+    b.check([alarm(), alarm()] == ['', ''], 'no alarm while there is one machine')
+    proxy = Proxy(b)
+    text = open(b.home + '/m1/config.toml').read()
+    write(b.home + '/m1/config.toml', re.sub('127.0.0.1:[0-9]+', f'127.0.0.1:{b.address}', text))
+    proxy.lose = b'/run/finish'
+    p = b.agent('now', 'site', stderr=subprocess.PIPE)
+    b.check(proxy.lost.wait(30), 'the answer is lost')
+    p.kill(), p.wait()
+    proxy.lose = None
+    b.check(alarm() == '' and len(b.backups()) == 4, 'a lost answer is not an alarm')
+    sh('cp', '-a', b.home + '/m1', b.home + '/thief')
+    os.remove(b.home + '/thief/state/site.last')
+    b.check('key of m1 (backup 4)' in alarm('thief'), 'a copy that does not know the last backup gives an alarm at once')
+    b.admin('site/trust/m1')
+    b.check('key of m1 (backup 5)' in alarm(), 'and so does the machine itself, after a backup that it did not make')
+    b.kill_vault(), b.start_vault()
+    b.check('key of m1' in alarm() and len(b.backups()) == 7, 'the alarm stays, also after a restart, and the backups go on')
+    b.check('someone else may have the key of m1' in open(b.dir + '/vault.log').read(), 'the owner of the server is told')
+    b.admin('site/trust/m1'), b.admin('site/trust/m1', 404)
+    b.check(alarm() == '', 'until the owner says that all is well')
 
 
 def full_disk(b):
@@ -650,7 +680,7 @@ def full_server(b):
     os.remove(b.srv + '/filler')
     b.run('now', 'site')
     b.check(len(b.backups()) == 2, 'with more space the next backup works')
-    leave_free(b.srv, 3), b.ask('POST', '/site/run/begin')
+    leave_free(b.srv, 3), b.ask('POST', '/site/run/begin', BEGIN)
     answers = []
     for size in range(2 * MB, 4 * MB, 64 << 10):  # one of them fails only with its last bytes
         piece = os.urandom(size)
@@ -749,7 +779,7 @@ def rules(b):
     b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, retention, space, full_disk, full_server, slow_connection, restore, rules)}
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, copied_key, retention, space, full_disk, full_server, slow_connection, restore, rules)}
 
 
 def main():

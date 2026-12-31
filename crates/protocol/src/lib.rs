@@ -66,6 +66,14 @@ impl Signed<'_> {
     }
 }
 
+/// What a machine sends when it wants to back up.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Begin {
+    /// The number of its last backup. More than one when it did not hear whether a backup was confirmed.
+    pub last: Vec<u64>,
+}
+
 /// What a machine sends when a backup is complete: every part of it at once, so that it counts as a whole or not at all.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

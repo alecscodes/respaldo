@@ -169,7 +169,7 @@ async fn route(vault: &Arc<Vault>, request: &Parts, body: Body) -> Res<Response>
     let (kind, path) = match (&request.method, rest) {
         (&Method::POST, []) => return create(vault, app, &caller).await,
         (&Method::POST, ["run", "begin"]) => {
-            return Ok(match runs::begin(vault, app, &caller).await? {
+            return Ok(match runs::begin(vault, app, &caller, body).await? {
                 Some(number) => number.to_string().into_response(),
                 None => StatusCode::ACCEPTED.into_response(),
             });

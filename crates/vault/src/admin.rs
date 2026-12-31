@@ -24,6 +24,7 @@ pub fn listen(vault: Arc<Vault>) -> anyhow::Result<()> {
         .route("/{app}", get(list))
         .route("/{app}/space", get(show_space))
         .route("/{app}/{number}/{action}", post(act))
+        .route("/{app}/trust/{machine}", post(trust))
         .with_state(vault);
     tokio::spawn(async move { axum::serve(listener, router).await });
     Ok(())
@@ -55,6 +56,12 @@ async fn act(
         Ok(StatusCode::OK)
     });
     change.await.expect("the task does not panic")
+}
+
+/// The owner has looked at the alarm about a copied key.
+async fn trust(State(vault): State<Arc<Vault>>, Path((app, machine)): Path<(String, String)>) -> Res<StatusCode> {
+    let trust = |book: &mut Book| book.suspects.remove(&machine).ok_or((StatusCode::NOT_FOUND, "there is no alarm"));
+    vault.registry.change(&vault, &app, trust).await.map(|_| StatusCode::OK)
 }
 
 fn apply(book: &mut Book, number: u64, action: &str) -> Res<()> {
