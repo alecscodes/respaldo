@@ -4,14 +4,14 @@ use crate::{
     config::{Config, private_dir},
     link::Link,
     restic,
-    schedule::{cron_line, last_tick},
+    schedule::check_cron,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use respaldo_protocol::{Disk, size};
-use std::{fs, path::Path, process::ExitCode, time::Duration};
+use std::{fs, process::ExitCode};
 use tokio::process::Command;
 
-pub async fn run(config: &Config, path: &Path) -> Result<ExitCode> {
+pub async fn run(config: &Config) -> Result<ExitCode> {
     let mut healthy = true;
     let mut check = |what: &str, result: Result<String>| {
         healthy &= result.is_ok();
@@ -28,16 +28,8 @@ pub async fn run(config: &Config, path: &Path) -> Result<ExitCode> {
         check(&format!("{name}: its files and databases can be read"), sources(config, name).await);
         check(&format!("{name}: the server knows it"), server(config, name).await);
     }
-    if config.apps.values().any(|app| !app.at.is_empty()) {
-        let recent = last_tick(config).is_some_and(|passed| passed < Duration::from_secs(15 * 60));
-        let cron = if recent {
-            Ok(String::new())
-        } else {
-            cron_line(config, path).and_then(|line| {
-                bail!("it did not in the last 15 minutes. Run `crontab -e` and add this line:\n{line}")
-            })
-        };
-        check("cron starts the backups", cron);
+    if !config.apps.is_empty() {
+        check("cron starts respaldo", check_cron(config).map(|()| String::new()));
     }
     Ok(if healthy { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
@@ -78,6 +70,6 @@ async fn sources(config: &Config, name: &str) -> Result<String> {
 }
 
 async fn server(config: &Config, name: &str) -> Result<String> {
-    let backups = Link::new(config)?.backups_soon(name).await?;
+    let backups = Link::new(config)?.backups_soon(&config.id(name)).await?;
     Ok(format!(", with {} backups", backups.len()))
 }

@@ -40,9 +40,9 @@ sudo tests/e2e/run.py
 | [`crates/agent`](crates/agent) | `respaldo`, the program on your machines |
 | [`crates/vault`](crates/vault) | Receives, checks, stores and serves backups. It has no way for a machine to delete data |
 | [`crates/protocol`](crates/protocol) | What a machine signs, shared by both |
-| `panel/` | The web panel. Not started: the [design](docs/design) comes first |
+| `panel/` | The web panel. Not started. Its [design](docs/design) is chosen |
 
-[Architecture](docs/architecture.md) explains the decisions. [SECURITY.md](SECURITY.md) explains what is protected and what is not.
+[Architecture](docs/architecture.md) explains the decisions, and [the socket for the panel](docs/panel-socket.md) what can be changed from outside. [SECURITY.md](SECURITY.md) explains what is protected and what is not.
 
 ## License
 

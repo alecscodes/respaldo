@@ -69,44 +69,46 @@ class Bench:
         return p
 
     def setup(self, apps=(('m1', 'site'), ('m2', 'shop')), exclude=(), init=True, **options):
-        machines, names = {}, {app for _, app in apps}
-        for machine in dict(apps):
-            folder = f'{self.home}/{machine}'
-            os.makedirs(folder), os.chmod(folder, 0o700)
-            mine = [app for m, app in apps if m == machine]
-            with open(folder + '/config.toml', 'w') as f:
-                f.write(f'server = "http://127.0.0.1:{self.address}"\nmachine = "{machine}"\nstate_dir = "state"\n')
-                for app in mine:
-                    f.write(f'[apps.{app}]\npaths = ["{self.home}/data"]\npassword_file = "password"\nexclude = {json.dumps(list(exclude))}\n')
-            with open(folder + '/password', 'w') as f:
-                f.write('test')
-            os.chmod(folder + '/password', 0o600)
-        sh('chown', '-R', f'{USER}:{USER}', self.home)
-        for machine in dict(apps):
-            self.run('terms', '--accept', machine=machine)
-            machines[machine] = {'public': self.run('keygen', machine=machine).out.strip(), 'apps': [a for m, a in apps if m == machine]}
-        with open(self.dir + '/password', 'w') as f:
-            f.write('test')
-        with open(self.dir + '/vault.json', 'w') as f:
-            json.dump({'machines': machines, 'apps': {a: {'password_file': self.dir + '/password'} for a in names}, 'reserve_mb': 0, **options}, f)
+        os.makedirs(self.dir + '/secrets')
+        with open(self.dir + '/secrets/vault.json', 'w') as f:
+            json.dump({'reserve_mb': 0, **options}, f)
         self.start_vault()
-        if init:
-            self.run('init', 'site')
+        for machine, app in apps:
+            self.new_machine(machine, f'[apps.{app}]\npaths = ["{self.home}/data"]\nexclude = {json.dumps(list(exclude))}\n')
+            self.link(machine)
+        for machine, app in apps:
+            if init and app == 'site':
+                self.allow(machine) if machine != 'm1' else None
+                self.run('init', 'site', machine=machine)
 
-    def ask(self, method, path, body=b'', machine='m1', key=None, at=None, nonce=None, sign=True, sent=None, signed_path=None, answer=True):
+    def new_machine(self, machine, settings=''):
+        folder = f'{self.home}/{machine}'
+        os.makedirs(folder), os.chmod(folder, 0o700), write(folder + '/config.toml', 'state_dir = "state"\n' + settings)
+        sh('chown', '-R', f'{USER}:{USER}', self.home)
+        self.run('terms', '--accept', machine=machine)
+
+    def link(self, machine, *args, apps=(), **options):
+        """Lets a machine in with a token, as somebody who sets up many machines would."""
+        token = self.owner('POST', 'tokens', {'machine': 'me.' + machine, 'apps': apps})['token']
+        return self.run('link', f'http://127.0.0.1:{self.address}', '--token', token, *args, machine=machine, **options)
+
+    def allow(self, machine, *apps):
+        self.owner('PUT', 'machines/me.' + machine, apps or ['me.site'])
+
+    def ask(self, method, path, body=b'', machine='m1', key=None, at=None, nonce=None, sign=True, sent=None, signed_path=None, answer=True, name=None, headers=()):
         """One request as a machine would sign it, or not quite."""
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as Key
         key = key or Key.from_private_bytes(bytes.fromhex(open(f'{self.home}/{machine}/machine.key').read()))
         at, nonce, digest = str(at or int(time.time() * 1000)), nonce or os.urandom(16).hex(), hashlib.sha256(body).hexdigest()
-        message = b'respaldo-req-v1'
+        machine, message = name or 'me.' + machine, b'respaldo-req-v1'
         for part in (method, signed_path or path, machine, at, nonce, digest):
             message += len(part.encode()).to_bytes(4, 'big') + part.encode()
-        headers = {'machine': machine, 'time': at, 'nonce': nonce, 'body': digest, 'signature': key.sign(message).hex()} if sign else {}
+        signed = {'machine': machine, 'time': at, 'nonce': nonce, 'body': digest, 'signature': key.sign(message).hex()} if sign else {}
         c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
         c.putrequest(method, path, skip_accept_encoding=True)
         sent = body if sent is None else sent
-        for k, v in headers.items():
-            c.putheader('x-respaldo-' + k, v)
+        for k, v in [*(('x-respaldo-' + k, v) for k, v in signed.items()), *headers]:
+            c.putheader(k, v)
         c.putheader('content-length', str(len(sent)))
         c.endheaders(sent)
         return c.getresponse().status if answer else c.close()
@@ -114,7 +116,7 @@ class Bench:
     # Vault
 
     def vault_command(self):
-        return [self.bin + '/respaldo-vault', '--data', self.srv, '--config', self.dir + '/vault.json', '--listen', f'127.0.0.1:{self.port}', '--restic', self.bin + '/restic', '--accept-terms']
+        return [self.bin + '/respaldo-vault', '--data', self.srv, '--config', self.dir + '/secrets/vault.json', '--listen', f'127.0.0.1:{self.port}', '--restic', self.bin + '/restic', '--accept-terms']
 
     def start_vault(self):
         limit = time.time() + 60
@@ -130,10 +132,21 @@ class Bench:
     def kill_vault(self):
         self.vault.kill(), self.vault.wait()
 
+    def owner(self, method, path, *body, code=200):
+        """What only the owner of the server may do. Returns the answer."""
+        c = http.client.HTTPConnection('vault')
+        c.sock = socket.socket(socket.AF_UNIX)
+        c.sock.connect(self.srv + '/admin/socket')
+        c.request(method, '/' + path, *(json.dumps(value).encode() for value in body), headers={'content-type': 'application/json'})
+        r = c.getresponse()
+        text = r.read().decode()
+        if r.status != code:
+            raise SystemExit(f'[{self.name}] FAIL {method} {path}: {r.status} {text}')
+        return json.loads(text) if text[:1] in ('{', '[') else text
+
     def admin(self, action, code=200):
-        """What only the owner of the server may do."""
-        r = sh('curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', '-X', 'POST', '--unix-socket', self.srv + '/admin/socket', 'http://vault/' + action)
-        self.check(int(r) == code, f'the owner asks {action}: {code}')
+        self.owner('POST', action, code=code)
+        self.check(True, f'the owner asks {action}: {code}')
 
     def wait(self, done, what):
         limit = time.time() + 60  # the vault deletes nothing in its first 20 seconds
@@ -142,8 +155,8 @@ class Bench:
         self.check(done(), what)
 
     def restic(self, *args):
-        env = {'RESTIC_PASSWORD': 'test', 'PATH': '/usr/bin:/bin', 'HOME': self.dir}
-        return subprocess.run([self.bin + '/restic', '-r', self.srv + '/apps/site', '--no-cache', *args], env=env, capture_output=True, text=True)
+        env = {'RESTIC_PASSWORD_FILE': self.dir + '/secrets/passwords/me.site', 'PATH': '/usr/bin:/bin', 'HOME': self.dir}
+        return subprocess.run([self.bin + '/restic', '-r', self.srv + '/apps/me.site', '--no-cache', *args], env=env, capture_output=True, text=True)
 
     def verify(self):
         self.kill_vault()
@@ -153,7 +166,7 @@ class Bench:
         self.check(r.returncode == 0, 'official restic check --read-data' + ('' if r.returncode == 0 else '\n' + (r.stdout + r.stderr)[-900:]))
 
     def stored(self):
-        return sum(e.stat().st_size for d in os.scandir(self.srv + '/apps/site/data') for e in os.scandir(d.path))
+        return sum(e.stat().st_size for d in os.scandir(self.srv + '/apps/me.site/data') for e in os.scandir(d.path))
 
     def restic_snapshots(self):
         return json.loads(self.restic('snapshots', '--json', '--no-lock').stdout)
@@ -171,11 +184,12 @@ def leave_free(folder, mb):
 
 
 class Proxy:
-    """A connection between the machines and the vault that is slow, or loses requests or answers."""
+    """A connection between the machines and the vault that is slow, or loses or changes requests or answers."""
 
     def __init__(self, bench, rate=None):
         self.port, self.rate, self.block, self.lose, self.lost = bench.port, rate, None, None, threading.Event()
         self.sent = 0  # bytes on the way to the vault
+        self.change = None  # what to replace in the answers, and with what
         self.listener = socket.create_server(('127.0.0.1', 0))
         bench.address = self.listener.getsockname()[1]
         threading.Thread(target=self.accept, daemon=True).start()
@@ -204,7 +218,7 @@ class Proxy:
                 if asked and (not up or asked[0] == self.block):
                     self.lost.set()
                     continue
-                target.sendall(data)
+                target.sendall(data.replace(*self.change) if self.change and not up else data)
         except OSError:
             pass
         for end in (source, target):
@@ -271,75 +285,75 @@ def attack(b):
     """What someone without the right to do so might try."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as Key
     blob(b.home + '/data/f.bin', 20, 1), b.setup(), b.run('now', 'site')
-    files = lambda: {path: entry for path, entry in manifest(b.srv + '/apps/site').items() if entry[-1]}
+    files = lambda: {path: entry for path, entry in manifest(b.srv + '/apps/me.site').items() if entry[-1]}
     before, ask = files(), b.ask
 
     new = b'new data'
     name = hashlib.sha256(new).hexdigest()
-    snapshot = os.listdir(b.srv + '/apps/site/snapshots')[0]
-    pack = next(f for _, _, files in os.walk(b.srv + '/apps/site/data') for f in files)
+    snapshot = os.listdir(b.srv + '/apps/me.site/snapshots')[0]
+    pack = next(f for _, _, files in os.walk(b.srv + '/apps/me.site/data') for f in files)
     now = int(time.time() * 1000)
     clean = hashlib.sha256(b'clean').hexdigest()
-    b.check(ask('POST', f'/site/data/{name}', new) == 409, 'data without an open backup: refused')
-    b.check(ask('POST', f'/site/locks/{name}', new) == 409, 'a lock without an open backup: refused')
-    b.check(ask('POST', '/site/run/begin', BEGIN) == 200, 'a backup can begin')
-    b.check(ask('POST', '/site/run/begin', BEGIN, at=now) == 425, 'an earlier request to begin arrives late: refused')
+    b.check(ask('POST', f'/me.site/data/{name}', new) == 409, 'data without an open backup: refused')
+    b.check(ask('POST', f'/me.site/locks/{name}', new) == 409, 'a lock without an open backup: refused')
+    b.check(ask('POST', '/me.site/run/begin', BEGIN) == 200, 'a backup can begin')
+    b.check(ask('POST', '/me.site/run/begin', BEGIN, at=now) == 425, 'an earlier request to begin arrives late: refused')
     finish = lambda number=2, **parts: json.dumps({'number': number, 'parts': parts, 'label': None, 'warnings': False}).encode()
     arrived = hashlib.sha256(b'snapshot').hexdigest()
-    ask('POST', f'/site/snapshots/{arrived}', b'snapshot')
+    ask('POST', f'/me.site/snapshots/{arrived}', b'snapshot')
     for want, what, got in [
-        (200, 'a correct request is accepted', ask('POST', f'/site/data/{name}', new)),
-        (403, 'not signed', ask('GET', '/site/config', sign=False)),
-        (403, 'signed with another key', ask('POST', f'/site/data/{name}', new, key=Key.generate())),
-        (403, 'unknown machine', ask('GET', '/site/config', machine='mx', key=Key.generate())),
-        (403, 'machine 2 reads the app of machine 1', ask('GET', '/site/config', machine='m2')),
-        (403, 'machine 2 writes to the app of machine 1', ask('POST', f'/site/data/{name}', new, machine='m2')),
-        (403, 'machine 2 begins a backup of machine 1', ask('POST', '/site/run/begin', BEGIN, machine='m2')),
-        (403, 'signature taken from another address', ask('GET', '/site/config', signed_path='/site/keys/')),
-        (403, 'request from 10 minutes ago', ask('GET', '/site/config', at=now - 600_000)),
-        (403, 'request from the future', ask('GET', '/site/config', at=now + 600_000)),
-        (403, 'delete a backup', ask('DELETE', f'/site/snapshots/{snapshot}')),
-        (403, 'delete data', ask('DELETE', f'/site/data/{pack}')),
-        (403, 'delete the config', ask('DELETE', '/site/config')),
-        (403, 'replace the config', ask('POST', '/site/config', b'other')),
-        (403, 'add a key', ask('POST', f'/site/keys/{name}', new)),
-        (403, 'pass off an old backup as this one', ask('POST', '/site/run/finish', finish(files=snapshot))),
-        (404, 'claim a backup that is not there', ask('POST', '/site/run/finish', finish(files='a' * 64))),
-        (404, 'claim a backup of which only one part is there', ask('POST', '/site/run/finish', finish(database='a' * 64, files=arrived))),
-        (403, 'claim another number', ask('POST', '/site/run/finish', finish(1, files=arrived))),
-        (400, 'a backup without parts', ask('POST', '/site/run/finish', finish())),
-        (400, 'a label that changes the terminal', ask('POST', '/site/run/finish', finish(files=arrived).replace(b'null', b'"\\u001b[2J"'))),
-        (403, 'machine 2 lists the backups of machine 1', ask('GET', '/site/backups', machine='m2')),
-        (400, 'content changed on the way', ask('POST', f'/site/data/{clean}', b'clean', sent=b'virus')),
-        (400, 'a name that is not the hash', ask('POST', f"/site/data/{'a' * 64}", b'x')),
-        (400, 'a path with ..', ask('GET', '/site/data/../../vault.json')),
-        (400, 'an encoded path', ask('GET', '/site/snapshots/%2e%2e%2fconfig')),
+        (200, 'a correct request is accepted', ask('POST', f'/me.site/data/{name}', new)),
+        (403, 'not signed', ask('GET', '/me.site/config', sign=False)),
+        (403, 'signed with another key', ask('POST', f'/me.site/data/{name}', new, key=Key.generate())),
+        (403, 'unknown machine', ask('GET', '/me.site/config', machine='mx', key=Key.generate())),
+        (403, 'machine 2 reads the app of machine 1', ask('GET', '/me.site/config', machine='m2')),
+        (403, 'machine 2 writes to the app of machine 1', ask('POST', f'/me.site/data/{name}', new, machine='m2')),
+        (403, 'machine 2 begins a backup of machine 1', ask('POST', '/me.site/run/begin', BEGIN, machine='m2')),
+        (403, 'signature taken from another address', ask('GET', '/me.site/config', signed_path='/me.site/keys/')),
+        (403, 'request from 10 minutes ago', ask('GET', '/me.site/config', at=now - 600_000)),
+        (403, 'request from the future', ask('GET', '/me.site/config', at=now + 600_000)),
+        (403, 'delete a backup', ask('DELETE', f'/me.site/snapshots/{snapshot}')),
+        (403, 'delete data', ask('DELETE', f'/me.site/data/{pack}')),
+        (403, 'delete the config', ask('DELETE', '/me.site/config')),
+        (403, 'replace the config', ask('POST', '/me.site/config', b'other')),
+        (403, 'add a key', ask('POST', f'/me.site/keys/{name}', new)),
+        (403, 'pass off an old backup as this one', ask('POST', '/me.site/run/finish', finish(files=snapshot))),
+        (404, 'claim a backup that is not there', ask('POST', '/me.site/run/finish', finish(files='a' * 64))),
+        (404, 'claim a backup of which only one part is there', ask('POST', '/me.site/run/finish', finish(database='a' * 64, files=arrived))),
+        (403, 'claim another number', ask('POST', '/me.site/run/finish', finish(1, files=arrived))),
+        (400, 'a backup without parts', ask('POST', '/me.site/run/finish', finish())),
+        (400, 'a label that changes the terminal', ask('POST', '/me.site/run/finish', finish(files=arrived).replace(b'null', b'"\\u001b[2J"'))),
+        (403, 'machine 2 lists the backups of machine 1', ask('GET', '/me.site/backups', machine='m2')),
+        (400, 'content changed on the way', ask('POST', f'/me.site/data/{clean}', b'clean', sent=b'virus')),
+        (400, 'a name that is not the hash', ask('POST', f"/me.site/data/{'a' * 64}", b'x')),
+        (400, 'a path with ..', ask('GET', '/me.site/data/../../secrets')),
+        (400, 'an encoded path', ask('GET', '/me.site/snapshots/%2e%2e%2fconfig')),
         (400, 'an app name with ..', ask('GET', '/../config')),
-        (403, 'a one-time number that is too long', ask('GET', '/site/config', nonce='a' * 5000)),
+        (403, 'a one-time number that is too long', ask('GET', '/me.site/config', nonce='a' * 5000)),
     ]:
         b.check(got == want, f'{what}: {got}')
     for i in range(20):
         piece = os.urandom(4 * MB)
-        ask('POST', f'/site/data/{hashlib.sha256(piece).hexdigest()}', piece, answer=False)
+        ask('POST', f'/me.site/data/{hashlib.sha256(piece).hexdigest()}', piece, answer=False)
     limit, uploads = time.time() + 10, lambda: os.listdir(b.srv + '/uploads')
     while uploads() and time.time() < limit:
         time.sleep(.1)
     b.check(uploads() == [], 'machines that hang up during an upload leave no temporary files')
     same = dict(at=int(time.time() * 1000), nonce='ab' * 16)
-    first, second = ask('GET', '/site/config', **same), ask('GET', '/site/config', **same)
+    first, second = ask('GET', '/me.site/config', **same), ask('GET', '/me.site/config', **same)
     b.check((first, second) == (200, 403), f'the same request sent twice: {first}, then {second}')
     old = dict(at=int(time.time() * 1000), nonce='cd' * 16)
-    ask('GET', '/site/config', **old), b.kill_vault(), b.start_vault()
-    b.check(ask('GET', '/site/config', **old) == 425, 'an old request sent again after the vault restarts')
-    for file in ('machine.key', 'password'):
+    ask('GET', '/me.site/config', **old), b.kill_vault(), b.start_vault()
+    b.check(ask('GET', '/me.site/config', **old) == 425, 'an old request sent again after the vault restarts')
+    for file in ('machine.key', 'passwords/site'):
         os.chmod(f'{b.home}/m1/{file}', 0o644)
         r = b.run('list', 'site', code=1)
         b.check('can be read by other users' in r.err, f'the agent refuses a {file} that others can read')
         os.chmod(f'{b.home}/m1/{file}', 0o600)
-    os.remove(f'{b.srv}/apps/site/data/{name[:2]}/{name}')
-    os.remove(f'{b.srv}/apps/site/snapshots/{arrived}')
+    os.remove(f'{b.srv}/apps/me.site/data/{name[:2]}/{name}')
+    os.remove(f'{b.srv}/apps/me.site/snapshots/{arrived}')
     for path in files().keys() - before.keys():  # the uploads that arrived before the machine hung up
-        os.remove(f'{b.srv}/apps/site/{path}') if path.startswith('data/') else None
+        os.remove(f'{b.srv}/apps/me.site/{path}') if path.startswith('data/') else None
     b.check(files() == before and len(b.backups()) == 1, 'the original backup is untouched, and the only one')
 
 
@@ -374,7 +388,7 @@ def stopped(b):
         os.killpg(p.pid, s) if everyone else p.send_signal(s)
         what = s.name + (' from a terminal' if everyone else '')
         b.check(p.wait(20) == 1, f'{what}: stops with an error code')
-        b.check(os.listdir(b.srv + '/apps/site/locks') == [], f'{what}: leaves no lock')
+        b.check(os.listdir(b.srv + '/apps/me.site/locks') == [], f'{what}: leaves no lock')
     b.check(b.backups() == [], 'no false success')
     b.run('now', 'site')
     b.check(b.stored() < 400 * MB * 1.1, f'sent {b.stored() // MB} MB in total for 400 MB of data')
@@ -396,17 +410,17 @@ def server_dies(b):
         b.kill_vault(), time.sleep(1.5), b.start_vault()
     b.check(p.wait() == 0, 'the backup finishes by itself')
     b.check(b.stored() < 900 * MB * 1.05, f'sent {b.stored() // MB} MB for 900 MB of data')
-    b.kill_vault(), write(b.srv + '/state/site.run', '{"machine": "m1", "before": []}')
+    b.kill_vault(), write(b.srv + '/state/me.site.run', '{"machine": "me.m1", "before": []}')
     restic = b.bin + '/restic'
     os.rename(restic, restic + '.real'), write(b.dir + '/slow', '')
     write(restic, f'#!/bin/sh\n[ -e {b.dir}/slow ] && sleep 3\nexec {restic}.real "$@"\n'), os.chmod(restic, 0o755)
     b.start_vault()
-    b.check(b.ask('POST', '/site/run/begin', BEGIN) == 202, 'after a backup that was cut short the vault cleans up')
+    b.check(b.ask('POST', '/me.site/run/begin', BEGIN) == 202, 'after a backup that was cut short the vault cleans up')
     time.sleep(.5), b.kill_vault()
     second = subprocess.run(b.vault_command(), capture_output=True, text=True, timeout=10)
     b.check(second.returncode == 1 and 'already uses' in second.stderr, 'a new vault waits until the restic of the dead one has ended')
     b.start_vault()
-    b.check(b.ask('POST', '/site/run/begin', BEGIN) == 202, 'and cleans up again, because the first time did not finish')
+    b.check(b.ask('POST', '/me.site/run/begin', BEGIN) == 202, 'and cleans up again, because the first time did not finish')
     os.remove(b.dir + '/slow'), b.run('now', 'site')
 
 
@@ -423,20 +437,20 @@ def confirmed(b):
     b.check(p.wait(90) == 0 and json.loads(p.stdout.read())['backup'] == 1, 'the machine asks again and gets the same answer')
     b.check([x['backup'] for x in b.backups()] == [1], 'the backup is there once')
     # The vault stops after it wrote the registry, and before it closed the run.
-    b.kill_vault(), write(b.srv + '/state/site.run', '{"machine": "m1", "before": []}'), b.start_vault()
-    book = json.load(open(b.srv + '/state/site.json'))
-    b.check(b.ask('POST', '/site/run/finish', book['backups'][0]['proof']['body'].encode()) == 200, 'the machine asks again')
-    b.check(not os.path.exists(b.srv + '/state/site.run') and len(b.backups()) == 1, 'and the run is closed')
+    b.kill_vault(), write(b.srv + '/state/me.site.run', '{"machine": "me.m1", "before": []}'), b.start_vault()
+    book = json.load(open(b.srv + '/state/me.site.json'))
+    b.check(b.ask('POST', '/me.site/run/finish', book['backups'][0]['proof']['body'].encode()) == 200, 'the machine asks again')
+    b.check(not os.path.exists(b.srv + '/state/me.site.run') and len(b.backups()) == 1, 'and the run is closed')
     b.run('now', 'site')
     b.check([x['backup'] for x in b.backups()] == [1, 2], 'the next one gets the next number')
     b.kill_vault()
-    good = open(b.srv + '/state/site.json').read()
+    good = open(b.srv + '/state/me.site.json').read()
     for what, content in (('damaged', good[:-20]), ('from another version', good.replace('"version":1', '"version":2'))):
-        write(b.srv + '/state/site.json', content)
+        write(b.srv + '/state/me.site.json', content)
         r = subprocess.run(b.vault_command(), capture_output=True, text=True, timeout=10)
-        b.check(r.returncode == 1 and 'state/site.json' in r.stderr, f'with a registry that is {what} the vault does not start, and names the file')
-    write(b.srv + '/state/site.json', good)
-    for what, path in (('registry', '/state/site.json'), ('folder with the backups', '/apps/site')):
+        b.check(r.returncode == 1 and 'state/me.site.json' in r.stderr, f'with a registry that is {what} the vault does not start, and names the file')
+    write(b.srv + '/state/me.site.json', good)
+    for what, path in (('registry', '/state/me.site.json'), ('folder with the backups', '/apps/me.site')):
         os.rename(b.srv + path, b.dir + '/gone')
         r = subprocess.run(b.vault_command(), capture_output=True, text=True, timeout=10)
         b.check(r.returncode == 1 and path in r.stderr, f'without the {what} of an app the vault does not start, and does not begin a new one')
@@ -446,7 +460,7 @@ def confirmed(b):
     b.check('not set up' in b.run('list', 'site', code=1).err, 'when the disk of the server is not mounted, nobody hears that there are no backups')
     os.rename(b.srv, b.dir + '/empty'), os.rename(b.dir + '/gone', b.srv)
     try:
-        b.ask('GET', '/site/backups')
+        b.ask('GET', '/me.site/backups')
     except (ConnectionError, http.client.HTTPException):
         pass
     b.check(b.vault.wait(10) == 1, 'when the disk is mounted after that, the vault stops, because it knows nothing about it')
@@ -459,40 +473,50 @@ def signed(b):
     os.makedirs(b.home + '/data'), write(b.home + '/data/f.txt', 'first'), b.setup(apps=(('m1', 'site'), ('m2', 'site'))), b.run('now', 'site')
     write(b.home + '/data/f.txt', 'second'), b.run('now', 'site')
     back, target = lambda: open(f'{b.home}/back{b.home}/data/f.txt').read(), ('--target', b.home + '/back')
-    config, machines = b.home + '/m2/config.toml', json.load(open(b.dir + '/vault.json'))['machines']
-    b.check('[trust]' in b.run('restore', 'site', *target, code=1, machine='m2').err, 'another machine needs the public key of the first one')
+    config, link = b.home + '/m2/config.toml', b.home + '/m2/link.toml'
+    good, text = open(link).read(), open(config).read()
     b.check([x['verified'] for x in b.backups()] == [True, True], 'the machine recognizes its own backups')
-    text = open(config).read()
-    write(config, text + f'\n[trust]\nm1 = ["{machines["m2"]["public"]}"]\n')
+    write(link, re.sub('"me.m1" = .*', '', good))
+    b.check('is not known here' in b.run('restore', 'site', *target, code=1, machine='m2').err, 'another machine needs the public key of the first one')
+    other = re.search('"me.m2" = (.*)', good)[1]
+    write(config, text + f'\n[trust]\n"me.m1" = {other}\n')
     b.check('signature' in b.run('restore', 'site', *target, code=1, machine='m2').err, 'with the wrong key it refuses')
-    write(config, text + f'\n[trust]\nm1 = ["{machines["m2"]["public"]}", "{machines["m1"]["public"]}"]\n')
+    b.run('init', 'site', machine='m2'), write(config, text)
     b.run('restore', 'site', *target, machine='m2')
     b.check(back() == 'second', 'with the right key it restores'), shutil.rmtree(b.home + '/back')
 
-    book = json.load(open(b.srv + '/state/site.json'))
+    book = json.load(open(b.srv + '/state/me.site.json'))
     first, second = book['backups']
     other = {**second, 'proof': {**second['proof'], 'body': first['proof']['body']}}
     for what, latest in (('with other content', other), ('that is an old one with a new date', {**second, 'proof': first['proof'], 'time_ms': second['time_ms'] + 86_400_000}), ('that is an old one with a new number', {**first, 'number': 2})):
-        b.kill_vault(), write(b.srv + '/state/site.json', json.dumps({**book, 'backups': [first, latest]})), b.start_vault()
+        b.kill_vault(), write(b.srv + '/state/me.site.json', json.dumps({**book, 'backups': [first, latest]})), b.start_vault()
         r = b.run('restore', 'site', *target, code=1)
         b.check(re.search('signature|damaged', r.err) and not os.path.exists(b.home + '/back'), f'a backup {what} is refused, and nothing is written')
         b.check(b.run('list', 'site', code=None).returncode == 1 or [x['verified'] for x in b.backups()] == [True, False], 'the list says so too')
-    b.kill_vault(), write(b.srv + '/state/site.json', json.dumps(book)), b.start_vault()
-    write(config, text)
+    b.kill_vault(), write(b.srv + '/state/me.site.json', json.dumps(book)), b.start_vault()
+    write(link, re.sub('"me.m1" = .*', '', good))
     b.run('restore', 'site', *target, '--unverified', machine='m2')
     b.check(back() == 'second', 'with --unverified the owner can still get the data'), shutil.rmtree(b.home + '/back')
     one, two = (json.loads(x['proof']['body'])['parts']['files'] for x in (first, second))
-    snapshots = b.srv + '/apps/site/snapshots/'
+    snapshots = b.srv + '/apps/me.site/snapshots/'
     os.rename(snapshots + two, b.dir + '/two'), shutil.copy(snapshots + one, snapshots + two)
     shutil.rmtree(b.home + '/m1/state/cache')
     b.run('restore', 'site', *target, code=1)
     b.check(not os.path.exists(f'{b.home}/back{b.home}/data/f.txt'), 'a snapshot whose content was replaced is refused')
     os.rename(b.dir + '/two', snapshots + two)
+    proxy, link, before = Proxy(b), b.home + '/m1/link.toml', len(b.backups())
+    text = open(link).read()
+    write(link, text.replace(f':{b.port}', f':{b.address}'))
+    proxy.change = (b'"size":', b'"sizE":')
+    p = b.agent('now', 'site')
+    time.sleep(5), b.check(p.poll() is None and len(b.owner('GET', 'me.site')) == before, 'a list of data that somebody changed on the way is not believed')
+    proxy.change = None
+    b.check(p.wait(60) == 0 and len(b.owner('GET', 'me.site')) == before + 1, 'and the backup goes on when the true one arrives'), write(link, text)
 
 
 def retention(b):
     """Old backups go to the trash and then away, but never one with Keep or one of the last 3 good ones."""
-    week, state, big = 7 * 24 * 3600 * 1000, b.srv + '/state/site.json', b.home + '/data/big.bin'
+    week, state, big = 7 * 24 * 3600 * 1000, b.srv + '/state/me.site.json', b.home + '/data/big.bin'
     proxy = Proxy(b)
     blob(big, 10, 0), b.setup(retention={'daily': 1, 'weekly': 0, 'monthly': 0})
     live = lambda: [x['backup'] for x in b.backups() if not x['trashed']]
@@ -510,10 +534,10 @@ def retention(b):
     b.run('restore', 'site', '2', '--target', b.home + '/back')
     b.check(os.path.getsize(b.home + '/back' + big) == 10 * MB, 'a backup in the trash can still be restored')
     b.check('trash' in b.run('keep', 'site', '2', code=1).err, 'a machine cannot take a backup out of the trash')
-    b.check(b.ask('POST', '/site/backups/1/unkeep') == 400 and b.ask('POST', '/site/backups/4/trash') == 400, 'a machine cannot remove Keep or use the trash')
-    b.check(b.ask('POST', '/site/backups/4/keep', machine='m2') == 403, 'a machine cannot touch the backups of another app')
+    b.check(b.ask('POST', '/me.site/backups/1/unkeep') == 400 and b.ask('POST', '/me.site/backups/4/trash') == 400, 'a machine cannot remove Keep or use the trash')
+    b.check(b.ask('POST', '/me.site/backups/4/keep', machine='m2') == 403, 'a machine cannot touch the backups of another app')
     b.check(stat.S_IMODE(os.stat(b.srv + '/admin').st_mode) == 0o700, 'only the owner of the server can reach the admin socket')
-    b.admin('site/1/trash', 409), b.admin('site/9/keep', 404), b.admin('other/1/keep', 404), b.admin('site/3/untrash', 200), b.admin('site/5/trash', 200)
+    b.admin('me.site/1/trash', 409), b.admin('me.site/9/keep', 404), b.admin('me.other/1/keep', 404), b.admin('me.site/3/untrash', 200), b.admin('me.site/5/trash', 200)
     b.check(live() == [1, 3, 4, 6] and status()[3] == (True, None), 'the owner can use the trash, and what comes back stays')
 
     proxy.block = b'/run/finish'
@@ -542,14 +566,14 @@ done
 exit $code
 """), os.chmod(restic, 0o755), write(hold + 'forget', ''), write(hold + 'prune', '')
     b.start_vault(), change_state(age)
-    write(b.srv + '/state/site.run', '{"machine": "m1", "before": []}')  # of a machine that has been silent for days
+    write(b.srv + '/state/me.site.run', '{"machine": "me.m1", "before": []}')  # of a machine that has been silent for days
     for step in ('forget', 'prune'):
         b.wait(lambda: os.path.exists(f'{hold}{step}.reached'), f'after 7 days the trash is emptied, and the server stops just after `{step}`')
         b.kill_vault()
         b.check([x['number'] for x in json.load(open(state))['backups'] if x['trashed']] == [5], 'the list does not offer what may be gone')
         b.start_vault()
     b.wait(lambda: json.load(open(state))['loose'] == {}, 'then it starts again and finishes')
-    b.check(not os.path.exists(b.srv + '/state/site.run'), 'a machine whose data may be gone cannot finish its backup any more')
+    b.check(not os.path.exists(b.srv + '/state/me.site.run'), 'a machine whose data may be gone cannot finish its backup any more')
     b.check(sorted(status()) == [1, 3, 4, 5, 6, 8], 'and nothing is deleted an hour too early')
     b.check(len(b.restic_snapshots()) == 6 and b.stored() < before - 9 * MB, f'the space is free: {before // MB} MB before, {b.stored() // MB} MB now')
     for n in (1, 4, 8):
@@ -560,7 +584,7 @@ exit $code
 def space(b):
     """A limit for the backups, and a disk that fills up."""
     b.small_disk(b.srv, 600)
-    big, state = b.home + '/data/big.bin', b.srv + '/state/site.json'
+    big, state = b.home + '/data/big.bin', b.srv + '/state/me.site.json'
     blob(big, 20, 0), b.setup(limit_mb=70, reserve_mb=100, retention={'daily': 1, 'weekly': 0, 'monthly': 0})
     now = lambda n: (blob(big, 20, n), json.loads(b.run('now', 'site', '--json').out))[1]['notice'] or ''
     held = lambda: [x['backup'] for x in b.backups()]
@@ -575,15 +599,15 @@ def space(b):
     big_backup(5), b.wait(lambda: 'choose what to delete' in log(), 'when that is not enough, the owner has to decide')
     b.check('choose what to delete' in (big_backup(6)['notice'] or ''), 'and backups go on, with a warning')
     b.wait(lambda: held() == [4, 5, 6], 'the last 3 good ones stay, also above the limit')
-    report = json.loads(sh('curl', '-s', '--unix-socket', b.srv + '/admin/socket', 'http://vault/site/space'))
+    report = b.owner('GET', 'me.site/space')
     frees = {x['backup']: x['frees'] // MB for x in report['backups']}
     b.check(frees == {4: 20, 5: 60, 6: 60} and report['backups'][-1]['backup'] == 4 and report['space']['used'] > 140 * MB, f'the server says what each backup frees, the most first: {frees} MB')
 
     cleaned = log().count('choose what to delete')
-    b.admin('site/5/delete', 409), b.admin('site/5/trash')
+    b.admin('me.site/5/delete', 409), b.admin('me.site/5/trash')
     b.wait(lambda: log().count('choose what to delete') > cleaned, 'the server cleans up')
     b.check(held() == [4, 5, 6] and b.stored() > 140 * MB, 'what the owner puts in the trash stays there, even when there is no space')
-    b.admin('site/5/delete'), b.admin('site/6/trash'), b.admin('site/6/delete')
+    b.admin('me.site/5/delete'), b.admin('me.site/6/trash'), b.admin('me.site/6/delete')
     b.wait(lambda: held() == [4] and b.stored() < 21 * MB, 'until the owner deletes it')
     b.wait(lambda: 'there is enough space again' in log(), 'and then the server says that all is well')
 
@@ -592,10 +616,10 @@ def space(b):
     b.wait_stored(90 * MB, p), p.kill(), p.wait()
     for kind in ('index', 'snapshots', 'data'):
         junk = ('junk for ' + kind).encode()
-        b.check(b.ask('POST', f'/site/{kind}/{hashlib.sha256(junk).hexdigest()}', junk) == 200, f'a machine leaves junk in {kind}')
+        b.check(b.ask('POST', f'/me.site/{kind}/{hashlib.sha256(junk).hexdigest()}', junk) == 200, f'a machine leaves junk in {kind}')
     b.kill_vault()
-    b.check(b.stored() > 80 * MB and len(os.listdir(b.srv + '/apps/site/snapshots')) == 2, 'its backup is cut short, and what it sent is over the limit')
-    os.remove(b.srv + '/state/site.run'), b.start_vault()  # as if the machine was silent for 15 minutes
+    b.check(b.stored() > 80 * MB and len(os.listdir(b.srv + '/apps/me.site/snapshots')) == 2, 'its backup is cut short, and what it sent is over the limit')
+    os.remove(b.srv + '/state/me.site.run'), b.start_vault()  # as if the machine was silent for 15 minutes
     b.wait(lambda: b.stored() < 21 * MB, 'the vault deletes what belongs to no backup, also when restic stumbles over the junk')
     b.run('restore', 'site', '4', '--target', b.home + '/back')
     b.check(os.path.getsize(b.home + '/back' + big) == 20 * MB, 'and the good backup is whole')
@@ -604,8 +628,8 @@ def space(b):
     r = b.run('now', 'site', code=1)
     b.check('takes no new backups' in r.err and shutil.disk_usage(b.srv).free > 80 * MB, 'a backup stops before it uses the space that the server needs for itself')
     os.remove(b.srv + '/filler'), leave_free(b.srv, 90)
-    b.check('takes no new backups' in b.run('now', 'site', code=1).err and b.ask('POST', '/site/run/begin', BEGIN) == 507, 'the next one is refused at the beginning')
-    b.check(b.ask('POST', '/site/index/' + hashlib.sha256(b'x').hexdigest(), b'x') == 507, 'nothing else can fill the space that the server needs')
+    b.check('takes no new backups' in b.run('now', 'site', code=1).err and b.ask('POST', '/me.site/run/begin', BEGIN) == 507, 'the next one is refused at the beginning')
+    b.check(b.ask('POST', '/me.site/index/' + hashlib.sha256(b'x').hexdigest(), b'x') == 507, 'nothing else can fill the space that the server needs')
     b.kill_vault(), b.start_vault()
     b.wait(lambda: 'the disk of the server is full' in log(), 'and the owner is told')
     os.remove(b.srv + '/filler'), b.run('now', 'site')
@@ -619,8 +643,8 @@ def copied_key(b):
     alarm = lambda m='m1': ''.join(re.findall('the key of .*?[)]', json.loads(b.run('now', 'site', '--json', machine=m).out)['notice'] or ''))
     b.check([alarm(), alarm()] == ['', ''], 'no alarm while there is one machine')
     proxy = Proxy(b)
-    text = open(b.home + '/m1/config.toml').read()
-    write(b.home + '/m1/config.toml', re.sub('127.0.0.1:[0-9]+', f'127.0.0.1:{b.address}', text))
+    text = open(b.home + '/m1/link.toml').read()
+    write(b.home + '/m1/link.toml', re.sub('127.0.0.1:[0-9]+', f'127.0.0.1:{b.address}', text))
     proxy.lose = b'/run/finish'
     p = b.agent('now', 'site', stderr=subprocess.PIPE)
     b.check(proxy.lost.wait(30), 'the answer is lost')
@@ -629,13 +653,13 @@ def copied_key(b):
     b.check(alarm() == '' and len(b.backups()) == 4, 'a lost answer is not an alarm')
     sh('cp', '-a', b.home + '/m1', b.home + '/thief')
     os.remove(b.home + '/thief/state/site.last')
-    b.check('key of m1 (backup 4)' in alarm('thief'), 'a copy that does not know the last backup gives an alarm at once')
-    b.admin('site/trust/m1')
-    b.check('key of m1 (backup 5)' in alarm(), 'and so does the machine itself, after a backup that it did not make')
+    b.check('key of me.m1 (backup 4)' in alarm('thief'), 'a copy that does not know the last backup gives an alarm at once')
+    b.admin('me.site/trust/me.m1')
+    b.check('key of me.m1 (backup 5)' in alarm(), 'and so does the machine itself, after a backup that it did not make')
     b.kill_vault(), b.start_vault()
-    b.check('key of m1' in alarm() and len(b.backups()) == 7, 'the alarm stays, also after a restart, and the backups go on')
-    b.check('someone else may have the key of m1' in open(b.dir + '/vault.log').read(), 'the owner of the server is told')
-    b.admin('site/trust/m1'), b.admin('site/trust/m1', 404)
+    b.check('key of me.m1' in alarm() and len(b.backups()) == 7, 'the alarm stays, also after a restart, and the backups go on')
+    b.check('someone else may have the key of me.m1' in open(b.dir + '/vault.log').read(), 'the owner of the server is told')
+    b.admin('me.site/trust/me.m1'), b.admin('me.site/trust/me.m1', 404)
     b.check(alarm() == '', 'until the owner says that all is well')
 
 
@@ -861,9 +885,9 @@ def schedule(b):
 
     write(data + '/closed', ''), os.chmod(data + '/closed', 0), b.run('now', 'site', code=3)
     b.check('some files could not be read' in b.run('status', code=1).out, 'status tells about files that could not be read')
-    os.remove(data + '/closed'), os.chmod(b.home + '/m1/password', 0o644), since(done=now - 2 * 86400)
+    os.remove(data + '/closed'), os.chmod(b.home + '/m1/passwords/site', 0o644), since(done=now - 2 * 86400)
     b.check(cron() == 1 and 'chmod 600' in open(b.home + '/m1/state/respaldo.log').read(), 'a password that others can read stops only its own app')
-    os.chmod(b.home + '/m1/password', 0o600), write(config, 'x')
+    os.chmod(b.home + '/m1/passwords/site', 0o600), write(config, 'x')
     b.check(cron() == 1 and 'cannot parse' in open(b.home + '/m1/state/cron.log').read(), 'and a configuration with a mistake leaves its reason in cron.log')
     write(config, text), b.run('now', 'site')
 
@@ -916,13 +940,13 @@ def full_server(b):
     os.remove(b.srv + '/filler')
     b.run('now', 'site')
     b.check(len(b.backups()) == 2, 'with more space the next backup works')
-    leave_free(b.srv, 3), b.ask('POST', '/site/run/begin', BEGIN)
+    leave_free(b.srv, 3), b.ask('POST', '/me.site/run/begin', BEGIN)
     answers = []
     for size in range(2 * MB, 4 * MB, 64 << 10):  # one of them fails only with its last bytes
         piece = os.urandom(size)
         name = hashlib.sha256(piece).hexdigest()
-        path = f'{b.srv}/apps/site/data/{name[:2]}/{name}'
-        answers.append((b.ask('POST', f'/site/data/{name}', piece), os.path.exists(path) and os.path.getsize(path) == size))
+        path = f'{b.srv}/apps/me.site/data/{name[:2]}/{name}'
+        answers.append((b.ask('POST', f'/me.site/data/{name}', piece), os.path.exists(path) and os.path.getsize(path) == size))
         os.path.exists(path) and os.remove(path)
     b.check(set(answers) == {(200, True), (507, False)}, 'a piece is stored completely or refused, whatever the free space')
     os.remove(b.srv + '/filler')
@@ -949,7 +973,7 @@ def restore(b):
         write(f'{data}/ăîșț/{i}', i)
     os.makedirs(data + '/skip'), write(data + '/skip/x', 'x')
     b.setup(exclude=['skip']), b.run('now', 'site', '--label', 'before deploy')
-    b.check([(x['backup'], x['label'], x['machine']) for x in b.backups()] == [(1, 'before deploy', 'm1')], 'the label is saved')
+    b.check([(x['backup'], x['label'], x['machine']) for x in b.backups()] == [(1, 'before deploy', 'me.m1')], 'the label is saved')
     b.run('restore', 'site', '--target', b.home + '/back')
     shutil.rmtree(data + '/skip')
     os.utime(data, ns=(0, 0))
@@ -974,19 +998,176 @@ def restore(b):
     b.check(b.stored() - before < MB, f'nothing changed: sent {(b.stored() - before) // 1024} KB in {time.time() - t:.1f} s')
 
 
+def linking(b):
+    """A new machine is let in by its owner, and what it may do then."""
+    b.setup(apps=(('m1', 'site'),)), os.makedirs(b.home + '/data'), write(b.home + '/data/f.txt', 'x'), b.run('now', 'site')
+    b.new_machine('m2', f'[apps.shop]\npaths = ["{b.home}/data"]\n')
+    b.check('not linked' in b.run('now', 'shop', code=1, machine='m2').err, 'a machine that is not linked says so')
+
+    def show_code(*args):
+        p, text = b.agent('link', f'http://127.0.0.1:{b.port}', *args, machine='m2', stdout=subprocess.PIPE), ''
+        while text.count('    ') < 2:
+            text += p.stdout.readline()
+        return p, *re.findall('^    (.*)$', text, re.M)
+    p, code, fingerprint = show_code()
+    p.kill(), p.wait()
+    p, again, _ = show_code()
+    b.check(re.fullmatch('[B-Z2-9]{4}-[B-Z2-9]{4}', code) and again == code, 'it shows a code, and the same one after an interruption')
+    link = 'links/' + code.replace('-', '')
+    b.check(b.owner('GET', link)['fingerprint'] == fingerprint, 'the owner sees the same key as the machine')
+    b.owner('GET', 'links/BBBBBBBB', code=404), b.owner('POST', 'links/BBBBBBBB', {'machine': 'me.m2'}, code=404)
+    b.owner('POST', link, {'machine': 'you.m2', 'apps': ['me.site']}, code=400), b.owner('POST', link, {'machine': 'me.m2', 'apps': ['me.none']}, code=404)
+    b.check(p.poll() is None, 'a wrong code, an app of another account or an unknown one lets nobody in')
+    b.owner('POST', link, {'machine': 'me.m2'})
+    b.check(p.wait(20) == 0, 'the owner types the code, and the machine is linked'), b.owner('GET', link, code=404)
+    b.check('--again' in b.run('link', f'http://127.0.0.1:{b.port}', machine='m2', code=1).err, 'it is not linked again by mistake')
+    b.check('respaldo init' in b.run('now', 'shop', machine='m2', code=1).err, 'an app that the server does not have yet needs an init')
+
+    b.run('init', 'shop', machine='m2'), b.run('now', 'shop', machine='m2')
+    b.check(b.ask('POST', '/you.shop/', machine='m2') == 403 and b.ask('POST', '/plain/', machine='m2') == 403, 'it cannot add an app to another account')
+    b.check(b.ask('GET', '/me.site/access', machine='m2') == 403, 'and does not get the password of an app that it may not use')
+    b.new_machine('m3', f'[apps.site]\npaths = ["{b.home}/data"]\n')
+    b.check('may not use this app' in (b.link('m3'), b.run('init', 'site', machine='m3', code=1))[1].err, 'an app that is already there needs the permission of the owner')
+    token = b.owner('POST', 'tokens', {'machine': 'me.m4'})['token']
+    b.new_machine('m4'), b.new_machine('m5')
+    use = lambda machine, code: b.run('link', f'http://127.0.0.1:{b.port}', '--token', token, machine=machine, code=code)
+    b.check('already used' in (use('m4', 0), use('m5', 1))[1].err, 'a token works once')
+
+    old = open(b.home + '/m1/machine.key').read()
+    shutil.rmtree(b.home + '/m1/passwords'), b.link('m1', '--again', apps=['me.site']), b.run('init', 'site')
+    b.check(open(b.home + '/m1/machine.key').read() != old and b.backups()[0]['verified'], 'a machine that is linked again gets a new key, and still recognizes its backups')
+    r = b.run('now', 'site', '--json')
+    b.check('someone else' not in str(json.loads(r.out)['notice']), 'and that is not taken for a copied key')
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as Key
+    b.check(b.ask('GET', '/me.site/config', key=Key.from_private_bytes(bytes.fromhex(old))) == 403, 'its old key does not work any more')
+    folder = b.home + '/m1/'
+    os.rename(folder + 'machine.key', folder + 'new.key'), write(folder + 'machine.key', old), os.chmod(folder + 'machine.key', 0o600), sh('chown', '-R', f'{USER}:{USER}', folder)
+    b.run('link', f'http://127.0.0.1:{b.port}'), b.run('now', 'site')
+    b.check(True, 'a link that stopped just before its end goes on')
+    shutil.rmtree(b.home + '/m1'), b.new_machine('m1', f'[apps.site]\npaths = ["{b.home}/data"]\n'), b.link('m1'), b.run('init', 'site')
+    b.run('restore', 'site', '--target', b.home + '/back')
+    b.check(open(f'{b.home}/back{b.home}/data/f.txt').read() == 'x', 'a machine that lost everything still has its apps, and restores its backup')
+    b.check('someone else' not in str(json.loads(b.run('now', 'site', '--json').out)['notice']), 'and its next backup is no alarm either')
+
+    def knock(address):
+        key = Key.generate()
+        name, body = key.public_key().public_bytes_raw().hex(), json.dumps({'name': 'web', 'system': 'linux', 'token': None}).encode()
+        return b.ask('POST', '/-/link', body, key=key, name=name, headers=[('x-forwarded-for', address), ('x-forwarded-for', '6.6.6.6')])
+    b.check([knock(f'10.0.0.{n}') for n in range(6)] == [200] * 5 + [503], 'a stranger with many invented addresses cannot take all the places')
+    b.new_machine('m6')
+    start, r = time.time(), b.run('link', 'http://127.0.0.1:1', machine='m6', code=1)
+    b.check('does not answer: ' in r.err and time.time() - start < 40, 'a wrong address is told soon')
+
+    b.owner('DELETE', 'machines/me.m2')
+    b.check('was removed' in b.run('now', 'shop', code=1, machine='m2').err, 'a machine that the owner removes can do nothing')
+    b.kill_vault(), os.rename(b.dir + '/secrets/server.key', b.dir + '/server.key')
+    r = subprocess.run(b.vault_command(), capture_output=True, text=True, timeout=20)
+    b.check(r.returncode == 1 and 'server.key is missing' in r.stderr, 'the vault does not start without its key')
+    write(b.dir + '/secrets/server.key', '7' * 64), b.start_vault()
+    backups, p = len(b.owner('GET', 'me.site')), b.agent('now', 'site', stderr=subprocess.PIPE)
+    time.sleep(3)
+    b.check(p.poll() is None and len(b.owner('GET', 'me.site')) == backups, 'a server with another key gets no backup'), p.kill(), p.wait()
+    b.check('does not answer' in b.run('status', code=1).out, 'and is not believed')
+    b.kill_vault(), os.rename(b.dir + '/server.key', b.dir + '/secrets/server.key'), b.start_vault(), b.run('now', 'site')
+    codes = [b.ask('POST', f'/me.x{n}/') for n in range(203)]
+    known = len(json.load(open(b.dir + '/secrets/vault.json'))['apps'])
+    b.check(codes[-4:] == [409] * 4 and known == 200 == len(os.listdir(b.dir + '/secrets/passwords')), 'a machine cannot fill the server with apps')
+
+
+def panel(b):
+    """What the owner changes while everything goes on."""
+    blob(b.home + '/data/f.bin', 5, 1), b.setup(), b.run('now', 'site')
+    cron = lambda code=0: b.run('tick', code=code)
+    choice = lambda **changes: {'retention': None, 'limit_mb': None, 'at': [], **changes}
+    book = lambda: json.load(open(b.srv + '/state/me.site.json'))
+    view = lambda: next(app for app in b.owner('GET', 'overview?account=me')['apps'] if app['id'] == 'me.site')
+    b.check('crontab -e' in b.run('doctor', code=1).out and 'crontab -e' in b.run('schedule', 'site', '03:00').err, 'without cron doctor and schedule say what is missing')
+    b.run('schedule', 'site'), cron(), b.check(len(b.backups()) == 1, 'without a schedule cron makes no backup'), b.run('doctor')
+    asked = lambda: view()['backups']['asked']
+    b.owner('POST', 'me.site/now')
+    b.ask('POST', '/me.site/run/begin', b'{"last": [1]}')
+    b.check(asked() == ['me.m1'], 'the owner asks for a backup, and one that is cut short is not enough')
+    cron(), cron()
+    b.check(len(b.backups()) == 2 and asked() == [], 'cron makes it once')
+    in_12_hours, now = (time.strftime('%H:%M', time.localtime(time.time() + h * 3600)) for h in (12, 0))
+    b.owner('PUT', 'me.site', choice(at=[in_12_hours])), cron()
+    machine = lambda: next(m for m in b.owner('GET', 'overview')['machines'] if m['id'] == 'me.m1')
+    status = lambda: json.loads(b.run('status', '--json', code=None).out)[0]
+    b.check(status()['next'], 'the schedule of the panel arrives at the machine')
+    cron()
+    report = machine()['report']['apps']['me.site']
+    b.check(report['next'] == status()['next'] and report['paths'] == [b.home + '/data'], 'and the panel sees what the machine backs up, and when')
+    b.run('schedule', 'site', '03:00', '15:00')
+    b.check(view()['backups']['choice']['at'] == ['03:00', '15:00'], 'the machine can change its schedule too')
+    b.check('not a time' in b.run('schedule', 'site', '25:00', code=2).err, 'a wrong time is refused')
+    b.owner('POST', 'me.site/now'), cron(), b.kill_vault()
+    r = cron(None)
+    b.check('last known schedule' in r.err and r.returncode == 0 and len(book()['backups']) == 3, 'without the server the last schedule goes on, and what the owner asked for is not done twice'), b.start_vault()
+
+    for n in range(4, 6):
+        b.run('now', 'site')
+    one_a_day = book()
+    for days, backup in enumerate(reversed(one_a_day['backups'])):
+        backup['time_ms'] -= days * 24 * 3600 * 1000
+    b.kill_vault(), write(b.srv + '/state/me.site.json', json.dumps(one_a_day)), b.start_vault()
+    b.check(one_a_day['hold_ms'] == 0, 'nothing is held')
+    keep_one = {'daily': 1, 'weekly': 0, 'monthly': 0}
+    b.owner('PUT', 'me.site', choice(limit_mb=1, retention=keep_one))
+    b.wait(lambda: [x['number'] for x in book()['backups'] if x['trashed']] == [1, 3], 'with a shorter retention and a low limit the older ones go to the trash')
+    time.sleep(25)  # the vault deletes nothing in its first 20 seconds
+    b.owner('PUT', 'me.site', choice(limit_mb=1, retention=keep_one)), time.sleep(2)
+    b.check(len(book()['backups']) == 5 and book()['hold_ms'] > 0, 'but nothing is deleted for 7 days')
+    b.owner('PUT', 'me.site', choice()), b.wait(lambda: not any(x['trashed'] for x in book()['backups']), 'so the owner can still undo it')
+    b.owner('PUT', 'me.site', choice(limit_mb=2**44)), b.check(b.owner('GET', 'me.site/space')['space']['limit'] > 1 << 60, 'a huge limit is no small one')
+    b.owner('PUT', 'accounts/me', 1)
+    b.check('account' in b.run('now', 'site', code=1).err, 'above the limit of the account no new backup starts')
+    blob(b.home + '/more/f.bin', 30, 2), b.new_machine('m3', f'[apps.extra]\npaths = ["{b.home}/more"]\n'), b.link('m3')
+    b.owner('PUT', 'accounts/me', 10), b.run('init', 'extra', machine='m3')
+    b.check('account' in b.run('now', 'extra', code=1, machine='m3').err, 'and a new app counts from its first piece')
+    b.owner('PUT', 'accounts/me', None), b.run('now', 'site')
+
+    b.owner('DELETE', 'me.site')
+    b.check('was removed' in b.run('now', 'site', code=1).err and len(book()['backups']) == 6, 'an app that the owner removes is closed, and still there')
+    b.owner('POST', 'me.site/back'), b.run('now', 'site')
+    b.check(len(b.backups()) == 7, 'it can be brought back')
+    b.run('init', 'shop', machine='m2'), b.run('now', 'shop', machine='m2'), b.owner('DELETE', 'me.shop')
+    b.kill_vault()
+    path = b.srv + '/state/me.shop.json'
+    write(path, json.dumps({**json.load(open(path)), 'removed_ms': 7 * 24 * 3600 * 1000})), b.start_vault()
+    broken = b.dir + '/secrets/vault.json.new'  # the next change of the settings fails
+    b.kill_vault(), os.mkdir(broken), b.start_vault()
+    b.wait(lambda: 'me.shop: cannot delete it' in open(b.dir + '/vault.log').read(), 'when a removed app cannot be deleted, it is said')
+    b.owner('POST', 'me.shop/back', code=409), os.rmdir(broken), b.kill_vault(), b.start_vault()
+    gone = lambda: not any(os.path.exists(x) for x in (path, b.srv + '/apps/me.shop', b.dir + '/secrets/passwords/me.shop'))
+    b.wait(gone, 'after 7 days everything of a removed app is deleted, and only of that one')
+    b.check('me.shop' not in open(b.dir + '/secrets/vault.json').read() and len(b.backups()) == 7, 'the vault forgets it')
+    b.kill_vault(), b.start_vault(), b.run('init', 'shop', machine='m2'), b.run('now', 'shop', machine='m2')
+
+
+def leave_lock(b):
+    """What a cleaning leaves behind when it is cut short."""
+    env = {'RESTIC_PASSWORD_FILE': b.dir + '/secrets/passwords/me.site', 'PATH': '/usr/bin:/bin', 'HOME': b.dir}
+    p = subprocess.Popen([b.bin + '/restic', '-r', b.srv + '/apps/me.site', '--no-cache', 'prune'], env=env, stdout=subprocess.DEVNULL)
+    while not os.listdir(b.srv + '/apps/me.site/locks'):
+        time.sleep(.001)
+    p.kill(), p.wait()
+
+
 def rules(b):
     """Two backups at once, unreadable files, and a server that disappears."""
-    fresh = b.spawn([b.bin + '/respaldo', '--config', b.home + '/new/config.toml', 'keygen'], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    fresh = b.spawn([b.bin + '/respaldo', '--config', b.home + '/new/config.toml', 'link', 'http://127.0.0.1:1'], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
     b.check('respaldo terms --accept' in fresh.communicate()[1] and fresh.returncode == 1, 'the agent does nothing until the terms are accepted')
     server = subprocess.run([b.bin + '/respaldo-vault', '--data', b.dir + '/x', '--config', '/dev/null'], capture_output=True, text=True)
     b.check('--accept-terms' in server.stderr and server.returncode == 1 and not os.path.exists(b.dir + '/x'), 'the vault does not start until the terms are accepted')
     [blob(f'{b.home}/data/{i}.bin', 60, i) for i in range(5)]
     b.setup(apps=(('m1', 'site'), ('m2', 'site')), init=False)
-    b.check(b.ask('POST', '/site/') == 200 and b.ask('POST', '/site/', machine='m2') == 409, 'while one machine creates an app, another one cannot')
-    b.ask('POST', f"/site/keys/{hashlib.sha256(b'key').hexdigest()}", b'key')  # and then it was interrupted
+    b.check(b.ask('POST', '/me.site/') == 200, 'a machine adds an app'), b.allow('m2')
+    b.check(b.ask('POST', '/me.site/', machine='m2') == 409, 'while one machine creates an app, another one cannot')
+    b.ask('POST', f"/me.site/keys/{hashlib.sha256(b'key').hexdigest()}", b'key')  # and then it was interrupted
     both = [b.agent('init', 'site', machine=m, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for m in ('m1', 'm2')]
     b.check([p.wait() for p in both] == [0, 1], 'of two machines that create it at once, one succeeds')
-    b.check(len(os.listdir(b.srv + '/apps/site/keys')) == 1 and b.restic('cat', 'config').returncode == 0, 'the app can be opened')
+    b.run('init', 'site'), b.run('init', 'site', machine='m2')
+    b.check(len(os.listdir(b.srv + '/apps/me.site/keys')) == 1 and b.restic('cat', 'config').returncode == 0, 'the app can be opened')
     second = subprocess.run(b.vault_command(), capture_output=True, text=True, timeout=10)
     b.check(second.returncode == 1 and 'already uses' in second.stderr, 'a second vault on the same folder does not start')
     p = b.agent('now', 'site', stderr=subprocess.DEVNULL)
@@ -1000,6 +1181,8 @@ def rules(b):
     b.check(p.wait() == 0, 'the first one is not disturbed')
     b.run('now', 'site', machine='m2')
     b.check(len(b.backups()) == 2, 'afterwards the second machine can go')
+    leave_lock(b), b.run('now', 'site')
+    b.check(True, 'a lock that a cleaning has left behind stops nobody')
     write(b.home + '/data/secret', 'x'), os.chmod(b.home + '/data/secret', 0)
     r = b.run('now', 'site', '--json', code=3)
     b.check(json.loads(r.out)['warnings'], 'an unreadable file gives a warning and exit code 3, and the rest is saved')
@@ -1010,12 +1193,12 @@ def rules(b):
     blob(b.home + '/data/more.bin', 200, 9)
     p, start = b.agent('now', 'site', stderr=subprocess.PIPE), b.stored()
     b.wait_stored(start + 30 * MB, p)
-    b.kill_vault(), write(b.srv + '/state/site.run', '{"machine": "m2", "before": []}'), b.start_vault()
+    b.kill_vault(), write(b.srv + '/state/me.site.run', '{"machine": "me.m2", "before": []}'), b.start_vault()
     b.check(p.wait(60) == 1 and 'another machine' in p.stderr.read(), 'a machine that was silent for too long and lost its turn stops at once, and says why')
     b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, copied_key, retention, space, databases, schedule, full_disk, full_server, slow_connection, restore, rules)}
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, linking, panel, copied_key, retention, space, databases, schedule, full_disk, full_server, slow_connection, restore, rules)}
 
 
 def main():

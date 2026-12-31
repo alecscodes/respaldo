@@ -38,15 +38,16 @@ impl Uploads {
     }
 }
 
-pub async fn write(vault: &Vault, path: &Path, want: &str, body: Body) -> Res<Response> {
+/// Returns how much was stored.
+pub async fn write(vault: &Vault, path: &Path, want: &str, body: Body) -> Res<u64> {
     let temporary = vault.uploads.folder.join(vault.uploads.next.fetch_add(1, Ordering::Relaxed).to_string());
     let result = receive(vault, &temporary, path, want, body).await;
     let _ = fs::remove_file(&temporary).await;
-    result.map(|()| StatusCode::OK.into_response())
+    result
 }
 
 /// The final name appears only after the content is complete, correct and on disk.
-async fn receive(vault: &Vault, temporary: &Path, path: &Path, want: &str, body: Body) -> Res<()> {
+async fn receive(vault: &Vault, temporary: &Path, path: &Path, want: &str, body: Body) -> Res<u64> {
     let mut file = fs::File::create(temporary).await.map_err(io)?;
     let (mut hash, mut size, mut stream) = (Sha256::new(), 0, body.into_data_stream());
     while let Some(chunk) = stream.next().await {
@@ -73,7 +74,8 @@ async fn receive(vault: &Vault, temporary: &Path, path: &Path, want: &str, body:
         }
         other => other.map_err(io)?,
     }
-    sync_folder(path).await.map_err(io)
+    sync_folder(path).await.map_err(io)?;
+    Ok(size as u64)
 }
 
 async fn hash_file(path: PathBuf) -> std::io::Result<String> {
@@ -93,7 +95,7 @@ async fn sync_folder(path: &Path) -> std::io::Result<()> {
 /// Replaces a file of the vault itself. After a power cut the old or the new content is there, never a part.
 pub async fn replace(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let temporary = path.with_added_extension("new");
-    let mut file = fs::File::create(&temporary).await?;
+    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&temporary).await?;
     file.write_all(content).await?;
     file.flush().await?;
     file.sync_all().await?;
@@ -174,15 +176,15 @@ pub fn walk(folder: PathBuf) -> std::io::Result<Vec<(String, u64)>> {
     Ok(files)
 }
 
-pub async fn list(folder: PathBuf) -> Res<Response> {
+/// What is in a folder of the repository, in the form that restic expects.
+pub async fn list(folder: PathBuf) -> Res<String> {
     let files =
         tokio::task::spawn_blocking(|| walk(folder)).await.map_err(|e| io(e.into()))?.map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "not found"),
             _ => io(e),
         })?;
     let files: Vec<_> = files.iter().map(|(name, size)| serde_json::json!({ "name": name, "size": size })).collect();
-    let body = serde_json::Value::Array(files).to_string();
-    Ok(([(header::CONTENT_TYPE, "application/vnd.x.restic.rest.v2")], body).into_response())
+    Ok(serde_json::Value::Array(files).to_string())
 }
 
 #[cfg(test)]

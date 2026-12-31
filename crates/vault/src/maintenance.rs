@@ -4,14 +4,16 @@
 
 use crate::{
     Vault,
-    registry::Book,
+    registry::{Book, sure},
     runs::{self, AFTER_START, restic},
-    space, store,
+    settings::Config,
+    space::{self, Notice, Space},
+    store,
 };
 use anyhow::{Context, anyhow};
 use respaldo_protocol::warn;
 use std::{sync::Arc, time::Duration};
-use tokio::time::Instant;
+use tokio::{fs, time::Instant};
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const SMALL_PRUNE: &[&str] = &["prune", "--max-repack-size", "0"];
@@ -22,8 +24,12 @@ pub async fn every_hour(vault: Arc<Vault>) {
     loop {
         let passed = last.elapsed();
         last = Instant::now();
-        for app in vault.config.apps.keys() {
-            clean(&vault, app, passed).await;
+        for app in vault.settings.now().apps.keys() {
+            if vault.registry.read(app, |book| book.removed).await == Ok(true) {
+                bury(&vault, app, passed).await;
+            } else {
+                clean(&vault, app, passed).await;
+            }
         }
         tokio::time::sleep(HOUR).await;
     }
@@ -35,10 +41,47 @@ pub fn clean_now(vault: &Arc<Vault>, app: &str) {
     tokio::spawn(async move { clean(&vault, &app, Duration::ZERO).await });
 }
 
-/// What the owner should know now, if anything.
-pub async fn notice(vault: &Vault, app: &str) -> Option<String> {
-    let space = space::measure(vault, app).await.ok().and_then(|space| space.notice());
-    [vault.registry.notice(app).await, space].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"))
+/// What the owner should know now.
+pub async fn notices(vault: &Vault, app: &str, space: Option<Space>) -> Vec<Notice> {
+    let copied_key = vault.registry.read(app, Book::notice).await.ok().flatten();
+    copied_key.into_iter().chain(space.and_then(|space| space.notice())).collect()
+}
+
+/// Deletes an app that was removed 7 days ago. Until then the owner can bring it back.
+async fn bury(vault: &Vault, app: &str, passed: Duration) {
+    let _turn = vault.cleaning.lock().await;
+    let over = vault.registry.change(vault, app, |book| Ok(book.bury(passed))).await == Ok(true);
+    if !over || !vault.runs.close(app, true) {
+        return;
+    }
+    match delete(vault, app).await {
+        Ok(()) => warn(format!("{app}: was removed 7 days ago, and is now deleted")),
+        Err(e) => warn(format!("{app}: cannot delete it, trying again in an hour: {e:#}")),
+    }
+    vault.runs.clear(app);
+}
+
+/// Until the settings forget the app, all of this can be done again. What may stay behind after that is an empty
+/// book and a password, and a new app with this name takes them over.
+async fn delete(vault: &Vault, app: &str) -> anyhow::Result<()> {
+    runs::forget(vault, app).await?;
+    match fs::remove_dir_all(vault.repo(app)).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let password = vault.settings.now().apps.get(app).map(|app| app.password_file.clone());
+    let forget = |config: &mut Config| {
+        config.apps.remove(app);
+        config.machines.values_mut().for_each(|machine| machine.apps.retain(|id| id != app));
+        Ok(())
+    };
+    vault.settings.change(vault, forget).await.map_err(|(_, why)| anyhow!(why))?;
+    vault.registry.remove(&vault.data, app).await?;
+    vault.spaces.lock().expect("spaces").remove(app);
+    if let Some(password) = password.filter(|file| file.is_relative()) {
+        store::remove(&vault.settings.path(&password)).await?;
+    }
+    Ok(())
 }
 
 async fn clean(vault: &Vault, app: &str, passed: Duration) {
@@ -47,8 +90,8 @@ async fn clean(vault: &Vault, app: &str, passed: Duration) {
     if let Err(e) = make_room(vault, app, passed).await {
         warn(format!("{app}: cannot clean up, trying again in an hour: {e:#}"));
     }
-    if let Some(notice) = vault.registry.notice(app).await {
-        warn(format!("{app}: {notice}"));
+    if let Some(notice) = vault.registry.read(app, Book::notice).await.ok().flatten() {
+        warn(format!("{app}: {}", notice.text));
     }
     let space = match space::measure(vault, app).await {
         Ok(space) => space,
@@ -58,16 +101,19 @@ async fn clean(vault: &Vault, app: &str, passed: Duration) {
     // When the owner has to decide, it is said again every time.
     let last = vault.notices.lock().expect("notices").insert(app.into(), notice.clone()).flatten();
     if last != notice || space.over() {
-        warn(format!("{app}: {}", notice.as_deref().unwrap_or("there is enough space again")));
+        warn(format!("{app}: {}", notice.as_ref().map_or("there is enough space again", |notice| &notice.text)));
     }
 }
 
 async fn make_room(vault: &Vault, app: &str, passed: Duration) -> anyhow::Result<()> {
-    let policy = vault.config.apps[app].retention.unwrap_or(vault.config.retention);
+    let default = vault.settings.now().retention;
     let space = space::measure(vault, app).await.context("cannot measure the space")?;
     let over = space.over();
     let snapshots = store::names(&vault.repo(app).join("snapshots")).await?;
-    let cleaning = |book: &mut Book| Ok((book.clean(policy, passed, snapshots, over), book.expired()));
+    let cleaning = |book: &mut Book| {
+        let policy = book.choice.retention.unwrap_or(default);
+        Ok((book.clean(policy, passed, snapshots, over), book.expired()))
+    };
     let ((trashed, gone), expired) =
         vault.registry.change(vault, app, cleaning).await.map_err(|(_, why)| anyhow!(why))?;
     if !trashed.is_empty() {
@@ -106,11 +152,7 @@ async fn free(vault: &Vault, app: &str, expired: &[String]) -> anyhow::Result<()
         }
     }
     // Only now, so that after a sudden stop all of this happens again.
-    let deleted = |book: &mut Book| {
-        book.deleted(expired);
-        Ok(())
-    };
-    vault.registry.change(vault, app, deleted).await.map_err(|(_, why)| anyhow!(why))
+    vault.registry.change(vault, app, sure(|book| book.deleted(expired))).await.map_err(|(_, why)| anyhow!(why))
 }
 
 /// No machine is working, and an earlier restic of this vault has ended: see the lock of the folder. So a lock
@@ -124,7 +166,14 @@ async fn restic_alone(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result
 /// no backup go, and the index is made again from the data.
 async fn prune_after_junk(vault: &Vault, app: &str) -> anyhow::Result<()> {
     let folder = vault.repo(app).join("snapshots");
-    let confirmed: Vec<String> = vault.registry.held(app).await.into_iter().flat_map(|b| b.snapshots).collect();
+    let confirmed: Vec<String> = vault
+        .registry
+        .held(app)
+        .await
+        .map_err(|(_, why)| anyhow!(why))?
+        .into_iter()
+        .flat_map(|b| b.snapshots)
+        .collect();
     for id in store::names(&folder).await?.iter().filter(|id| !confirmed.contains(id)) {
         store::remove(&folder.join(id)).await?;
     }
