@@ -141,6 +141,9 @@ class Bench:
     def stored(self):
         return sum(e.stat().st_size for d in os.scandir(self.srv + '/apps/site/data') for e in os.scandir(d.path))
 
+    def restic_snapshots(self):
+        return json.loads(self.restic('snapshots', '--json', '--no-lock').stdout)
+
     def backups(self):
         return json.loads(self.run('list', 'site', '--json').out)
 
@@ -154,10 +157,10 @@ def leave_free(folder, mb):
 
 
 class Proxy:
-    """A connection between the machines and the vault that is slow, or loses answers."""
+    """A connection between the machines and the vault that is slow, or loses requests or answers."""
 
     def __init__(self, bench, rate=None):
-        self.port, self.rate, self.lose, self.lost = bench.port, rate, None, threading.Event()
+        self.port, self.rate, self.block, self.lose, self.lost = bench.port, rate, None, None, threading.Event()
         self.sent = 0  # bytes on the way to the vault
         self.listener = socket.create_server(('127.0.0.1', 0))
         bench.address = self.listener.getsockname()[1]
@@ -170,20 +173,21 @@ class Proxy:
             if vault.connect_ex(('127.0.0.1', self.port)):
                 machine.close()
                 continue
-            asked = []  # set once a request with `lose` in it has passed
+            asked = []  # set once a request with `block` or `lose` in it has come
             threading.Thread(target=self.pump, args=(machine, vault, asked, True), daemon=True).start()
             threading.Thread(target=self.pump, args=(vault, machine, asked, False), daemon=True).start()
 
     def pump(self, source, target, asked, up):
         try:
             while data := source.recv(16384):
-                if up and self.lose and self.lose in data:
-                    asked.append(True)
+                for lost in (self.block, self.lose):
+                    if up and lost and lost in data:
+                        asked.append(lost)
                 if up:
                     self.sent += len(data)
                 if up and self.rate:
                     time.sleep(len(data) / self.rate)
-                if not up and asked:
+                if asked and (not up or asked[0] == self.block):
                     self.lost.set()
                     continue
                 target.sendall(data)
@@ -263,6 +267,9 @@ def attack(b):
     b.check(ask('POST', f'/site/locks/{name}', new) == 409, 'a lock without an open backup: refused')
     b.check(ask('POST', '/site/run/begin') == 200, 'a backup can begin')
     b.check(ask('POST', '/site/run/begin', at=now) == 425, 'an earlier request to begin arrives late: refused')
+    finish = lambda number=2, **parts: json.dumps({'number': number, 'parts': parts, 'label': None, 'warnings': False}).encode()
+    arrived = hashlib.sha256(b'snapshot').hexdigest()
+    ask('POST', f'/site/snapshots/{arrived}', b'snapshot')
     for want, what, got in [
         (200, 'a correct request is accepted', ask('POST', f'/site/data/{name}', new)),
         (403, 'not signed', ask('GET', '/site/config', sign=False)),
@@ -279,8 +286,13 @@ def attack(b):
         (403, 'delete the config', ask('DELETE', '/site/config')),
         (403, 'replace the config', ask('POST', '/site/config', b'other')),
         (403, 'add a key', ask('POST', f'/site/keys/{name}', new)),
-        (403, 'pass off an old backup as this one', ask('POST', f'/site/run/finish/{snapshot}')),
-        (404, 'claim a backup that is not there', ask('POST', f"/site/run/finish/{'a' * 64}")),
+        (403, 'pass off an old backup as this one', ask('POST', '/site/run/finish', finish(files=snapshot))),
+        (404, 'claim a backup that is not there', ask('POST', '/site/run/finish', finish(files='a' * 64))),
+        (404, 'claim a backup of which only one part is there', ask('POST', '/site/run/finish', finish(database='a' * 64, files=arrived))),
+        (403, 'claim another number', ask('POST', '/site/run/finish', finish(1, files=arrived))),
+        (400, 'a backup without parts', ask('POST', '/site/run/finish', finish())),
+        (400, 'a label that changes the terminal', ask('POST', '/site/run/finish', finish(files=arrived).replace(b'null', b'"\\u001b[2J"'))),
+        (403, 'machine 2 lists the backups of machine 1', ask('GET', '/site/backups', machine='m2')),
         (400, 'content changed on the way', ask('POST', f'/site/data/{clean}', b'clean', sent=b'virus')),
         (400, 'a name that is not the hash', ask('POST', f"/site/data/{'a' * 64}", b'x')),
         (400, 'a path with ..', ask('GET', '/site/data/../../vault.json')),
@@ -308,9 +320,10 @@ def attack(b):
         b.check('can be read by other users' in r.err, f'the agent refuses a {file} that others can read')
         os.chmod(f'{b.home}/m1/{file}', 0o600)
     os.remove(f'{b.srv}/apps/site/data/{name[:2]}/{name}')
+    os.remove(f'{b.srv}/apps/site/snapshots/{arrived}')
     for path in files().keys() - before.keys():  # the uploads that arrived before the machine hung up
         os.remove(f'{b.srv}/apps/site/{path}') if path.startswith('data/') else None
-    b.check(files() == before, 'the original backup is untouched')
+    b.check(files() == before and len(b.backups()) == 1, 'the original backup is untouched, and the only one')
 
 
 def killed(b):
@@ -348,11 +361,12 @@ def stopped(b):
     b.check(b.backups() == [], 'no false success')
     b.run('now', 'site')
     b.check(b.stored() < 400 * MB * 1.1, f'sent {b.stored() // MB} MB in total for 400 MB of data')
-    proxy.lose = b'/run/finish'
+    proxy.block = b'/run/finish'
     p = b.agent('now', 'site', stderr=subprocess.PIPE)
-    b.check(proxy.lost.wait(30), 'the answer of the server is lost at the end')
+    b.check(proxy.lost.wait(30), 'at the end the connection is lost')
     p.send_signal(signal.SIGTERM)
     b.check(p.wait(5) == 1 and 'before the server confirmed' in p.stderr.read(), 'it can still be stopped, and does not say that the backup is done')
+    b.check(len(b.restic_snapshots()) == 2 and len(b.backups()) == 1, 'a backup that the server did not confirm is not in the list')
 
 
 def server_dies(b):
@@ -377,6 +391,50 @@ def server_dies(b):
     b.start_vault()
     b.check(b.ask('POST', '/site/run/begin') == 202, 'and cleans up again, because the first time did not finish')
     os.remove(b.dir + '/slow'), b.run('now', 'site')
+
+
+def confirmed(b):
+    """The vault stops at the worst moment: the backup is confirmed, but the machine does not know."""
+    proxy = Proxy(b)
+    blob(b.home + '/data/f.bin', 20, 1), b.setup()
+    proxy.lose = b'/run/finish'
+    p = b.agent('now', 'site', '--json', stdout=subprocess.PIPE)
+    b.check(proxy.lost.wait(30), 'the answer is lost')
+    b.kill_vault()
+    proxy.lose = None
+    b.start_vault()
+    b.check(p.wait(90) == 0 and json.loads(p.stdout.read())['backup'] == 1, 'the machine asks again and gets the same answer')
+    b.check([x['backup'] for x in b.backups()] == [1], 'the backup is there once')
+    # The vault stops after it wrote the registry, and before it closed the run.
+    b.kill_vault(), write(b.srv + '/state/site.run', '{"machine": "m1", "before": []}'), b.start_vault()
+    book = json.load(open(b.srv + '/state/site.json'))
+    b.check(b.ask('POST', '/site/run/finish', book['backups'][0]['proof']['body'].encode()) == 200, 'the machine asks again')
+    b.check(not os.path.exists(b.srv + '/state/site.run') and len(b.backups()) == 1, 'and the run is closed')
+    b.run('now', 'site')
+    b.check([x['backup'] for x in b.backups()] == [1, 2], 'the next one gets the next number')
+    b.kill_vault()
+    good = open(b.srv + '/state/site.json').read()
+    for what, content in (('damaged', good[:-20]), ('from another version', good.replace('"version":1', '"version":2'))):
+        write(b.srv + '/state/site.json', content)
+        r = subprocess.run(b.vault_command(), capture_output=True, text=True, timeout=10)
+        b.check(r.returncode == 1 and 'state/site.json' in r.stderr, f'with a registry that is {what} the vault does not start, and names the file')
+    write(b.srv + '/state/site.json', good)
+    for what, path in (('registry', '/state/site.json'), ('folder with the backups', '/apps/site')):
+        os.rename(b.srv + path, b.dir + '/gone')
+        r = subprocess.run(b.vault_command(), capture_output=True, text=True, timeout=10)
+        b.check(r.returncode == 1 and path in r.stderr, f'without the {what} of an app the vault does not start, and does not begin a new one')
+        os.rename(b.dir + '/gone', b.srv + path)
+    b.start_vault()
+    b.kill_vault(), os.rename(b.srv, b.dir + '/gone'), os.makedirs(b.srv), b.start_vault()
+    b.check('not set up' in b.run('list', 'site', code=1).err, 'when the disk of the server is not mounted, nobody hears that there are no backups')
+    os.rename(b.srv, b.dir + '/empty'), os.rename(b.dir + '/gone', b.srv)
+    try:
+        b.ask('GET', '/site/backups')
+    except (ConnectionError, http.client.HTTPException):
+        pass
+    b.check(b.vault.wait(10) == 1, 'when the disk is mounted after that, the vault stops, because it knows nothing about it')
+    b.start_vault()
+    b.check([x['backup'] for x in b.backups()] == [1, 2], 'and after a new start everything is there')
 
 
 def full_disk(b):
@@ -453,7 +511,7 @@ def restore(b):
         write(f'{data}/ăîșț/{i}', i)
     os.makedirs(data + '/skip'), write(data + '/skip/x', 'x')
     b.setup(exclude=['skip']), b.run('now', 'site', '--label', 'before deploy')
-    b.check(b.backups()[0]['tags'] == ['before deploy'], 'the label is saved')
+    b.check([(x['backup'], x['label'], x['machine']) for x in b.backups()] == [(1, 'before deploy', 'm1')], 'the label is saved')
     b.run('restore', 'site', '--target', b.home + '/back')
     shutil.rmtree(data + '/skip')
     os.utime(data, ns=(0, 0))
@@ -465,6 +523,7 @@ def restore(b):
     b.check('not empty' in b.run('restore', 'site', '--target', b.home + '/back', code=1).err, 'it refuses a folder that is not empty')
     b.run('restore', 'site', '--target', b.home + '/one', '--only', data + '/.env')
     b.check([f for _, _, fs in os.walk(b.home + '/one') for f in fs] == ['.env'], 'one file can be restored alone')
+    b.check('no backup 7' in b.run('restore', 'site', '7', '--target', b.home + '/none', code=1).err and not os.path.exists(b.home + '/none'), 'a number that does not exist is refused')
     before = b.stored()
     with open(data + '/big.bin', 'r+b') as f:
         f.seek(300 * MB + 123), f.write(random.randbytes(MB))
@@ -472,6 +531,8 @@ def restore(b):
     b.check(b.stored() - before < 12 * MB, f'1 MB changed in a file of 700 MB: sent {(b.stored() - before) / MB:.1f} MB')
     before, t = b.stored(), time.time()
     b.run('now', 'site')
+    b.run('restore', 'site', '1', '--target', b.home + '/first')
+    b.check(manifest(b.home + '/first' + data) == want, 'the first backup can still be restored by its number')
     b.check(b.stored() - before < MB, f'nothing changed: sent {(b.stored() - before) // 1024} KB in {time.time() - t:.1f} s')
 
 
@@ -516,7 +577,7 @@ def rules(b):
     b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, full_disk, full_server, slow_connection, restore, rules)}
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, full_disk, full_server, slow_connection, restore, rules)}
 
 
 def main():

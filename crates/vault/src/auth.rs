@@ -10,9 +10,11 @@ use std::{
 
 pub struct Caller {
     pub machine: String,
-    pub time_ms: u64,
     /// What the machine signed for the body. The store checks it while receiving.
     pub body_hash: String,
+    pub time_ms: u64,
+    pub nonce: String,
+    pub signature: String,
 }
 
 /// Enough for 160 requests a second from one machine. A machine that sends more only slows itself down.
@@ -53,7 +55,8 @@ pub fn check(vault: &Vault, request: &Parts, app: &str) -> Res<Caller> {
     let machine = vault.config.machines.get(id).ok_or(deny("unknown machine"))?;
     let target = &request.uri.to_string();
     let signed = Signed { method: request.method.as_str(), target, machine: id, time_ms, nonce, body_hash };
-    if !signed.verify(&machine.public, header(H_SIGNATURE)?) {
+    let signature = header(H_SIGNATURE)?;
+    if !signed.verify(&machine.public, signature) {
         return Err(deny("bad signature"));
     }
     if !machine.apps.iter().any(|a| a == app) {
@@ -69,7 +72,13 @@ pub fn check(vault: &Vault, request: &Parts, app: &str) -> Res<Caller> {
         return Err((StatusCode::TOO_EARLY, "sign again"));
     }
     vault.nonces.claim(id, nonce, time_ms, now)?;
-    Ok(Caller { machine: id.into(), time_ms, body_hash: body_hash.into() })
+    Ok(Caller {
+        machine: id.into(),
+        body_hash: body_hash.into(),
+        time_ms,
+        nonce: nonce.into(),
+        signature: signature.into(),
+    })
 }
 
 #[cfg(test)]

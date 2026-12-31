@@ -1,8 +1,10 @@
-//! What a machine signs on every request. Shared by the agent and the vault.
+//! What a machine signs on every request, and what counts as a backup. Shared by the agent and the vault.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fmt::Display,
     io::Write,
     time::{SystemTime, UNIX_EPOCH},
@@ -10,6 +12,8 @@ use std::{
 
 /// How far apart the clocks of a machine and the vault may be.
 pub const WINDOW_MS: u64 = 300_000;
+/// How far the time that a machine signed for a backup may be from the time that the vault gives it.
+pub const PROOF_WINDOW_MS: u64 = 2 * WINDOW_MS;
 /// Restic packs are about 16 MB. Anything near this limit is not a backup.
 pub const MAX_BODY: usize = 256 << 20;
 
@@ -59,6 +63,49 @@ impl Signed<'_> {
     }
 }
 
+/// What a machine sends when a backup is complete: every part of it at once, so that it counts as a whole or not at all.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Finish {
+    /// Given by the vault at the beginning, so that the machine signs it too.
+    pub number: u64,
+    /// The restic snapshot of each part, such as `files`.
+    pub parts: BTreeMap<String, String>,
+    pub label: Option<String>,
+    /// Some files could not be read.
+    pub warnings: bool,
+}
+
+impl Finish {
+    /// Both sides use this, because neither of them trusts the other.
+    pub fn parse(body: &str) -> Option<Self> {
+        let finish: Self = serde_json::from_str(body).ok()?;
+        let parts =
+            !finish.parts.is_empty() && finish.parts.iter().all(|(name, id)| valid_name(name) && valid_hash(id));
+        (parts && finish.label.as_deref().is_none_or(valid_label)).then_some(finish)
+    }
+}
+
+/// The request that completed a backup, as its machine signed it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Proof {
+    pub time_ms: u64,
+    pub nonce: String,
+    pub signature: String,
+    /// A [`Finish`], byte for byte as it was sent.
+    pub body: String,
+}
+
+/// A backup that the vault has confirmed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Backup {
+    pub number: u64,
+    /// When the vault confirmed it. The clock of a machine can be wrong.
+    pub time_ms: u64,
+    pub machine: String,
+    pub proof: Proof,
+}
+
 /// Like `println!`, which panics when the disk is full or the terminal is gone. A backup that is done must
 /// not be reported as failed because of that.
 pub fn say(text: impl Display) {
@@ -87,6 +134,16 @@ pub fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !name.starts_with('-')
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// SHA-256 in lowercase hex.
+pub fn valid_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Restic separates labels with commas, and a label is printed in terminals.
+pub fn valid_label(label: &str) -> bool {
+    (1..=100).contains(&label.chars().count()) && !label.contains(|c: char| c == ',' || c.is_control())
 }
 
 #[cfg(test)]
@@ -138,6 +195,27 @@ mod tests {
         }
         for bad in ["", ".", "..", "a/b", "A", "-x", "a b", "ă", &"a".repeat(65)] {
             assert!(!valid_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_backup_is_only_accepted_when_it_is_complete_and_harmless() {
+        let id = "ab".repeat(32);
+        let parse = |parts: &str, rest: &str| {
+            Finish::parse(&format!(r#"{{"number":1,"parts":{{{parts}}},"warnings":false{rest}}}"#))
+        };
+        let good = parse(&format!(r#""files":"{id}""#), r#","label":"before deploy""#).unwrap();
+        assert_eq!((good.parts["files"].as_str(), good.label.as_deref()), (id.as_str(), Some("before deploy")));
+        for (parts, rest) in [
+            ("", ""),
+            (r#""files":"abc""#, ""),
+            (&format!(r#""../x":"{id}""#), ""),
+            (&format!(r#""files":"{id}""#), r#","label":"""#),
+            (&format!(r#""files":"{id}""#), r#","label":"a,b""#),
+            (&format!(r#""files":"{id}""#), r#","label":"\u001b[2J""#),
+            (&format!(r#""files":"{id}""#), r#","keep":true"#),
+        ] {
+            assert_eq!(parse(parts, rest), None, "{parts} {rest}");
         }
     }
 }

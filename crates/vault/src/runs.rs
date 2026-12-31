@@ -5,10 +5,13 @@
 //! is not in the index yet. The vault then runs `restic unlock` and `restic repair index`, so that
 //! nothing is sent twice.
 
-use crate::{Fail, Res, Vault, auth::Caller, deny, io, store};
+use crate::{Fail, Res, Vault, auth::Caller, deny, io, registry::Book, store};
 use anyhow::Context;
-use axum::http::StatusCode;
-use respaldo_protocol::warn;
+use axum::{
+    body::{Body, to_bytes},
+    http::StatusCode,
+};
+use respaldo_protocol::{Backup, Finish, PROOF_WINDOW_MS, Proof, now_ms, sha256_hex, warn};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -23,17 +26,13 @@ use tokio::{fs, process::Command, time::Instant};
 const LEASE: Duration = Duration::from_secs(15 * 60);
 const BUSY: Fail = (StatusCode::CONFLICT, "another machine is using this app");
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Phase {
     /// The vault is writing the marker and, after a run that was cut short, cleaning up.
     Preparing,
     /// Clean. Waiting for the machine to ask again.
     Ready,
     Open,
-    /// Remembered so that a machine can ask again when the answer got lost.
-    Done {
-        snapshot: String,
-    },
 }
 
 #[derive(Clone)]
@@ -50,7 +49,6 @@ impl Run {
             && match self.phase {
                 Phase::Preparing => true,
                 Phase::Ready | Phase::Open => self.last_seen.elapsed() < LEASE,
-                Phase::Done { .. } => false,
             }
     }
 }
@@ -69,6 +67,8 @@ enum Next {
 
 #[derive(Default)]
 pub struct Runs {
+    /// Held while a run begins or finishes, because both change the marker and the table below.
+    turn: tokio::sync::Mutex<()>,
     open: Mutex<HashMap<String, Run>>,
     /// When each machine signed its newest request to begin or create an app.
     newest: Mutex<HashMap<(String, String), u64>>,
@@ -171,7 +171,6 @@ impl Runs {
                 Phase::Preparing => return Ok((Next::Wait, before)),
                 Phase::Ready if run.machine == machine => Next::Continue,
                 Phase::Ready | Phase::Open => Next::Tidy,
-                Phase::Done { .. } => Next::Start,
             },
             None => Next::Start,
         };
@@ -189,25 +188,39 @@ impl Runs {
     }
 }
 
-/// 200 when the machine may start, 202 while the vault is still tidying up.
-pub async fn begin(vault: &Arc<Vault>, app: &str, Caller { machine, time_ms, .. }: &Caller) -> Res<StatusCode> {
+pub async fn require_app(vault: &Vault, app: &str) -> Res<()> {
     if !fs::try_exists(vault.repo(app).join("config")).await.map_err(io)? {
         return Err((StatusCode::NOT_FOUND, "this app is not set up yet"));
     }
+    Ok(())
+}
+
+/// Returns the number of the backup when the machine may start, and nothing while the vault is still tidying up.
+pub async fn begin(vault: &Arc<Vault>, app: &str, Caller { machine, time_ms, .. }: &Caller) -> Res<Option<u64>> {
+    require_app(vault, app).await?;
+    let _turn = vault.runs.turn.lock().await;
     vault.runs.in_order(app, machine, *time_ms)?;
     let (next, before) = vault.runs.next(app, machine)?;
     match next {
-        Next::Wait => return Ok(StatusCode::ACCEPTED),
-        Next::Continue => return Ok(StatusCode::OK),
+        Next::Wait => return Ok(None),
+        Next::Continue => return Ok(Some(vault.registry.given(app).await)),
         Next::Start | Next::Tidy => {}
     }
-    if let Err(e) = write_marker(vault, app, machine).await {
+    let give_number = |book: &mut Book| {
+        book.next += 1;
+        Ok(())
+    };
+    let claimed = match vault.registry.change(vault, app, give_number).await {
+        Ok(()) => write_marker(vault, app, machine).await,
+        failed => failed,
+    };
+    if let Err(e) = claimed {
         vault.runs.undo(app, before);
         return Err(e);
     }
     if next == Next::Start {
         vault.runs.set(app, machine, Phase::Open);
-        return Ok(StatusCode::OK);
+        return Ok(Some(vault.registry.given(app).await));
     }
     let (vault, app, machine) = (vault.clone(), app.to_string(), machine.to_string());
     tokio::spawn(async move {
@@ -217,7 +230,7 @@ pub async fn begin(vault: &Arc<Vault>, app: &str, Caller { machine, time_ms, .. 
         }
         vault.runs.set(&app, &machine, Phase::Ready);
     });
-    Ok(StatusCode::ACCEPTED)
+    Ok(None)
 }
 
 async fn tidy(vault: &Vault, app: &str) -> anyhow::Result<()> {
@@ -243,24 +256,47 @@ async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The vault decides that a backup exists, not the machine: the snapshot has to be here, and new.
-pub async fn finish(vault: &Vault, app: &str, machine: &str, snapshot: &str) -> Res<StatusCode> {
-    let done = Phase::Done { snapshot: snapshot.into() };
-    let last = vault.runs.open.lock().expect("runs").get(app).cloned();
-    if last.is_some_and(|run| run.machine == machine && run.phase == done) {
-        return Ok(StatusCode::OK);
+/// The vault decides that a backup exists, not the machine: every part has to be here, and new.
+pub async fn finish(vault: &Vault, app: &str, caller: Caller, body: Body) -> Res<()> {
+    const BAD_REQUEST: Fail = (StatusCode::BAD_REQUEST, "bad request");
+    let body = to_bytes(body, 64 << 10).await.map_err(|_| BAD_REQUEST)?;
+    if sha256_hex(&body) != caller.body_hash {
+        return Err((StatusCode::BAD_REQUEST, "the content was damaged on the way"));
     }
-    vault.runs.require_open(app, machine)?;
+    let body = String::from_utf8(body.into()).map_err(|_| BAD_REQUEST)?;
+    let Finish { number, parts, .. } = Finish::parse(&body).ok_or(BAD_REQUEST)?;
+    let _turn = vault.runs.turn.lock().await;
     let marker = read_marker(&vault.data, app).map_err(io)?;
-    if marker.is_none_or(|marker| marker.before.iter().any(|old| old == snapshot)) {
-        return Err(deny("that backup is older than this run"));
+    let new = marker.is_some_and(|marker| !parts.values().any(|id| marker.before.contains(id)));
+    let confirm = |book: &mut Book| {
+        // The answer got lost, and the machine asks again.
+        if book.backups.iter().any(|b| b.machine == caller.machine && b.proof.body == body) {
+            return Ok(());
+        }
+        vault.runs.require_open(app, &caller.machine)?;
+        if !new || number + 1 != book.next {
+            return Err(deny("that backup is not from this run"));
+        }
+        let snapshots = vault.repo(app).join("snapshots");
+        if !parts.values().all(|id| snapshots.join(id).exists()) {
+            return Err((StatusCode::NOT_FOUND, "that backup is not here"));
+        }
+        let (machine, time_ms) = (caller.machine.clone(), now_ms());
+        if time_ms.abs_diff(caller.time_ms) > PROOF_WINDOW_MS {
+            return Err((StatusCode::TOO_EARLY, "this took too long, sign again"));
+        }
+        let (nonce, signature) = (caller.nonce.clone(), caller.signature.clone());
+        let proof = Proof { time_ms: caller.time_ms, nonce, signature, body: body.clone() };
+        book.add(Backup { number, time_ms, machine, proof });
+        Ok(())
+    };
+    vault.registry.change(vault, app, confirm).await?;
+    // Also when it was confirmed before, because the vault may have stopped just before this.
+    if new {
+        fs::remove_file(marker_path(&vault.data, app)).await.map_err(io)?;
+        vault.runs.clear(app);
     }
-    if !fs::try_exists(vault.repo(app).join("snapshots").join(snapshot)).await.map_err(io)? {
-        return Err((StatusCode::NOT_FOUND, "that backup is not here"));
-    }
-    fs::remove_file(marker_path(&vault.data, app)).await.map_err(io)?;
-    vault.runs.set(app, machine, done);
-    Ok(StatusCode::OK)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -268,7 +304,13 @@ mod tests {
     use super::*;
 
     fn caller(machine: &str, time_ms: u64) -> Caller {
-        Caller { machine: machine.into(), time_ms, body_hash: String::new() }
+        Caller {
+            machine: machine.into(),
+            time_ms,
+            body_hash: String::new(),
+            nonce: String::new(),
+            signature: String::new(),
+        }
     }
 
     fn next(runs: &Runs, app: &str, machine: &str) -> Res<Next> {

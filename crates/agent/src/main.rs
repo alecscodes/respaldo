@@ -53,9 +53,8 @@ enum Command {
     /// Copy a backup into a folder. It never writes over the original files by itself
     Restore {
         app: String,
-        /// Backup ID from `respaldo list`, or `latest`
-        #[arg(default_value = "latest")]
-        backup: String,
+        /// Number from `respaldo list`. Without it, the latest backup
+        backup: Option<u64>,
         /// Folder to restore into. It has to be new or empty
         #[arg(long)]
         target: PathBuf,
@@ -94,6 +93,6 @@ async fn run(args: Args) -> Result<ExitCode> {
         Command::Init { app } => backup::init(&config, &app).await,
         Command::Now { app, label } => backup::now(&config, &app, label.as_deref(), args.json).await,
         Command::List { app } => backup::list(&config, &app, args.json).await,
-        Command::Restore { app, backup, target, only } => backup::restore(&config, &app, &backup, &target, &only).await,
+        Command::Restore { app, backup, target, only } => backup::restore(&config, &app, backup, &target, &only).await,
     }
 }

@@ -1,6 +1,7 @@
 //! The vault receives, stores and serves backups. Machines have no way to delete or replace data.
 
 mod auth;
+mod registry;
 mod runs;
 mod store;
 
@@ -14,10 +15,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use clap::Parser;
-use respaldo_protocol::{TERMS, now_ms, valid_name, warn};
+use respaldo_protocol::{TERMS, now_ms, valid_hash, valid_name, warn};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -83,12 +85,23 @@ struct Vault {
     started: u64,
     nonces: auth::Nonces,
     runs: runs::Runs,
+    registry: registry::Registry,
     uploads: store::Uploads,
 }
 
 impl Vault {
     fn repo(&self, app: &str) -> PathBuf {
         self.data.join("apps").join(app)
+    }
+
+    /// Stops the vault when another disk was mounted over its folder. What it knows is not about the backups
+    /// on that disk, and writing it there would destroy them.
+    fn require_same_folder(&self) {
+        let id = |file: std::io::Result<std::fs::Metadata>| file.map(|file| (file.dev(), file.ino())).ok();
+        if id(self.lock.metadata()) != id(std::fs::metadata(lock_path(&self.data))) {
+            warn(format!("{} is not the folder it was at the start. Start the vault again", self.data.display()));
+            std::process::exit(1);
+        }
     }
 }
 
@@ -110,6 +123,7 @@ fn io(e: std::io::Error) -> Fail {
 }
 
 async fn handle(State(vault): State<Arc<Vault>>, request: Request) -> Response {
+    vault.require_same_folder();
     let (parts, body) = request.into_parts();
     // On its own task, because a machine that hangs up must not stop the vault between two steps.
     let answer = tokio::spawn(async move {
@@ -136,14 +150,23 @@ async fn route(vault: &Arc<Vault>, request: &Parts, body: Body) -> Res<Response>
     let (kind, path) = match (&request.method, rest) {
         (&Method::POST, []) => return create(vault, app, &caller).await,
         (&Method::POST, ["run", "begin"]) => {
-            return Ok(runs::begin(vault, app, &caller).await?.into_response());
+            return Ok(match runs::begin(vault, app, &caller).await? {
+                Some(number) => number.to_string().into_response(),
+                None => StatusCode::ACCEPTED.into_response(),
+            });
         }
-        (&Method::POST, ["run", "finish", snapshot]) if is_hash(snapshot) => {
-            return Ok(runs::finish(vault, app, &caller.machine, snapshot).await?.into_response());
+        (&Method::POST, ["run", "finish"]) => {
+            runs::finish(vault, app, caller, body).await?;
+            return Ok(StatusCode::OK.into_response());
+        }
+        (&Method::GET, ["backups"]) => {
+            // After the disk was not mounted, "no backups yet" would be a false answer.
+            runs::require_app(vault, app).await?;
+            return Ok(vault.registry.list(app).await.into_response());
         }
         (&Method::GET, [kind]) if KINDS.contains(kind) => return store::list(repo.join(kind)).await,
         (_, ["config"]) => ("config", repo.join("config")),
-        (_, [kind, name]) if KINDS.contains(kind) && is_hash(name) => {
+        (_, [kind, name]) if KINDS.contains(kind) && valid_hash(name) => {
             if request.method == Method::POST && *name != caller.body_hash {
                 return Err((StatusCode::BAD_REQUEST, "the name is not the hash of the content"));
             }
@@ -192,6 +215,7 @@ async fn create(vault: &Vault, app: &str, caller: &Caller) -> Res<Response> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
         _ => {}
     }
+    vault.registry.create(&vault.data, app).await?;
     for kind in KINDS {
         fs::create_dir_all(repo.join(kind)).await.map_err(io)?;
     }
@@ -201,8 +225,8 @@ async fn create(vault: &Vault, app: &str, caller: &Caller) -> Res<Response> {
     Ok(StatusCode::OK.into_response())
 }
 
-fn is_hash(name: &str) -> bool {
-    name.len() == 64 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+fn lock_path(data: &Path) -> PathBuf {
+    data.join("lock")
 }
 
 fn load(path: &Path) -> anyhow::Result<Config> {
@@ -237,7 +261,7 @@ async fn main() -> anyhow::Result<()> {
     for folder in ["apps", "state"] {
         std::fs::create_dir_all(data.join(folder))?;
     }
-    let lock = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(data.join("lock"))?;
+    let lock = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(lock_path(&data))?;
     ensure!(
         lock.try_lock().is_ok(),
         "another respaldo-vault, or a restic that it started, already uses {}",
@@ -246,6 +270,7 @@ async fn main() -> anyhow::Result<()> {
     let vault = Vault {
         lock,
         runs: runs::Runs::load(&data, config.apps.keys())?,
+        registry: registry::Registry::load(&data, config.apps.keys())?,
         uploads: store::Uploads::reset(&data)?,
         data,
         restic: args.restic,

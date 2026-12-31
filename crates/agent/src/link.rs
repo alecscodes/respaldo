@@ -11,7 +11,9 @@ use axum::{
 };
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
-use respaldo_protocol::{H_BODY, H_MACHINE, H_NONCE, H_SIGNATURE, H_TIME, MAX_BODY, Signed, now_ms, sha256_hex, warn};
+use respaldo_protocol::{
+    Backup, Finish, H_BODY, H_MACHINE, H_NONCE, H_SIGNATURE, H_TIME, MAX_BODY, Signed, now_ms, sha256_hex, warn,
+};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -119,8 +121,8 @@ impl Link {
         }
     }
 
-    async fn post(&self, target: &str) -> Result<(StatusCode, Bytes)> {
-        let (status, _, body) = self.send(Method::POST, target, &HeaderMap::new(), Bytes::new()).await?;
+    async fn ask(&self, method: Method, target: &str, body: String) -> Result<(StatusCode, Bytes)> {
+        let (status, _, body) = self.send(method, target, &HeaderMap::new(), body.into()).await?;
         if !status.is_success() {
             bail!("the server refused: {}", String::from_utf8_lossy(&body));
         }
@@ -128,23 +130,35 @@ impl Link {
     }
 
     pub async fn create(&self, app: &str) -> Result<()> {
-        self.post(&format!("/{app}/")).await.map(drop)
+        self.ask(Method::POST, &format!("/{app}/"), String::new()).await.map(drop)
     }
 
-    /// Opens a run. The server may first have to clean up after one that was cut short.
-    pub async fn begin(&self, app: &str) -> Result<()> {
+    /// Opens a run and returns the number that its backup gets. The server may first have to clean up after
+    /// one that was cut short.
+    pub async fn begin(&self, app: &str) -> Result<u64> {
         let start = Instant::now();
-        while self.post(&format!("/{app}/run/begin")).await?.0 == StatusCode::ACCEPTED {
+        loop {
+            let (status, answer) = self.ask(Method::POST, &format!("/{app}/run/begin"), String::new()).await?;
+            if status != StatusCode::ACCEPTED {
+                return serde_json::from_slice(&answer).context("the server did not give the backup a number");
+            }
             if start.elapsed() > Duration::from_secs(2 * 3600) {
                 bail!("the server is still cleaning up after the last backup. Try again later");
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        Ok(())
     }
 
-    pub async fn finish(&self, app: &str, snapshot: &str) -> Result<()> {
-        self.post(&format!("/{app}/run/finish/{snapshot}")).await.map(drop)
+    /// Until the server has confirmed it, a backup does not count.
+    pub async fn finish(&self, app: &str, finish: &Finish) -> Result<()> {
+        let target = format!("/{app}/run/finish");
+        self.ask(Method::POST, &target, serde_json::to_string(finish)?).await.map(drop)
+    }
+
+    /// The confirmed backups, oldest first.
+    pub async fn backups(&self, app: &str) -> Result<Vec<Backup>> {
+        let (_, answer) = self.ask(Method::GET, &format!("/{app}/backups"), String::new()).await?;
+        serde_json::from_slice(&answer).context("the server sent a damaged list")
     }
 }
 
@@ -215,7 +229,7 @@ mod tests {
             told: Once::new(),
         };
         let start = Instant::now();
-        let error = link.post("/site/run/begin").await.unwrap_err().to_string();
+        let error = link.begin("site").await.unwrap_err().to_string();
         assert!(error.starts_with("gave up after 20 minutes"), "{error}");
         assert!((1180..=1200).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
     }
