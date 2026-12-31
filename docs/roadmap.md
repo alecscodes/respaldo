@@ -5,7 +5,7 @@
 | Engine | Signed requests, vault, backup, resume, restore, tight disk mode, registry of confirmed backups, signed backups, retention (7 daily, 4 weekly, 6 monthly), Keep, trash for 7 days, limits and a reserve on the disk, copied-key alarm, MySQL, PostgreSQL and SQLite, schedule through cron, `.respaldoignore`, `status`, `doctor`, linking with a code or a token, signed answers, schedules and settings from outside, file list, search, download, uploads, off-site copy with recovery, daily checks with repair | Works, tested end to end |
 | Design | Every screen and element, before any interface code | Chosen, see [design](design) |
 | Accounts | Accounts, invitations by link, two-factor sign-in | Next |
-| Agent | Setup in the terminal, detection of Laravel, WordPress, Node and cPanel, self-update | |
+| Agent | Setup and menu in the terminal, detection of Laravel, WordPress, Node and cPanel, restore in place, search, self-update, installer | Works, tested end to end on Linux. The server does not offer the program yet |
 | Panel | File manager, search in all backups, download, manual upload, activity | |
 | Care | Telegram, ntfy and webhook alerts, missed-backup alarm | |
 | 1.0 | macOS, a Time Machine-like mode, documentation, installation with Docker Compose, security review | |

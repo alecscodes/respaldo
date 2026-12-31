@@ -17,6 +17,7 @@ use respaldo_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Once,
@@ -65,7 +66,7 @@ fn harmless<'de, D: serde::Deserializer<'de>>(notice: D) -> Result<Option<String
 }
 
 /// Text of the server, without anything that could control the terminal.
-fn readable(text: &[u8]) -> String {
+pub fn readable(text: &[u8]) -> String {
     String::from_utf8_lossy(text).replace(char::is_control, " ")
 }
 
@@ -250,6 +251,19 @@ impl Link {
     /// The same, for commands that should not wait 20 minutes for a server that is down.
     pub async fn backups_soon(&self, app: &str) -> Result<Vec<Backup>> {
         self.soon(self.backups(app)).await
+    }
+
+    /// A public file. Nobody signs it here, because a release has a signature of its own.
+    pub async fn download(&self, path: &str, limit: u64, mut to: impl Write) -> Result<()> {
+        let request = self.http.get(format!("{}/download/{path}", self.server));
+        let answer = timeout(SILENCE, request.send()).await.context("no answer in time")??;
+        let (mut answer, mut size) = (answer.error_for_status()?, 0);
+        while let Some(chunk) = timeout(SILENCE, answer.chunk()).await.context("the answer stopped halfway")?? {
+            size += chunk.len() as u64;
+            ensure!(size <= limit, "{path} is larger than it should be");
+            to.write_all(&chunk)?;
+        }
+        Ok(())
     }
 
     /// Waits 20 seconds instead of 20 minutes.

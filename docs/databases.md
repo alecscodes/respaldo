@@ -57,7 +57,7 @@ The database file and its `-wal`, `-shm` and `-journal` files are left out of `p
 
 ## Restore
 
-`respaldo restore site --target back` puts the databases in `back/respaldo-databases`: `main.sql`, `stats.sql` and `local.sqlite`. Respaldo never changes a running database. Import into a new, empty one and look at it before you use it:
+`respaldo restore site --target back` puts the databases in `back/respaldo-databases`: `main.sql`, `stats.sql` and `local.sqlite`. Respaldo never changes a running database. It prints the command to import each of them into a new, empty one. Look at that one before you use it:
 
 ```bash
 mysql new_shop < back/respaldo-databases/main.sql

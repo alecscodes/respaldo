@@ -1,13 +1,16 @@
 //! Nobody uses Respaldo without accepting the license and the disclaimer first.
 
-use crate::config::private_dir;
+use crate::{
+    Output,
+    config::private_dir,
+    prompt::{ask, is_possible},
+};
 use anyhow::{Context, Result, bail};
-use respaldo_protocol::{TERMS, now_ms, sha256_hex};
+use respaldo_protocol::{TERMS, now_ms, sha256_hex, warn};
+use serde_json::json;
 use std::{
     fs,
-    io::{IsTerminal, Write, stderr, stdin},
     path::{Path, PathBuf},
-    process::ExitCode,
 };
 
 const SUMMARY: &str =
@@ -17,14 +20,12 @@ fn record(config: &Path) -> PathBuf {
     config.with_file_name("terms-accepted")
 }
 
-pub fn show(config: &Path, accept: bool) -> Result<ExitCode> {
+pub fn show(config: &Path, accept: bool) -> Result<Output> {
     if accept {
         save(config)?;
-        println!("Accepted.");
-    } else {
-        println!("{TERMS}");
+        return Ok(Output::new("Accepted.", json!({"accepted": true})));
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(Output::new(TERMS, json!({"terms": TERMS})))
 }
 
 /// Asks once per machine. New terms in an update never stop a nightly backup.
@@ -32,18 +33,13 @@ pub fn require(config: &Path) -> Result<()> {
     if record(config).is_file() {
         return Ok(());
     }
-    if !stdin().is_terminal() {
+    if !is_possible() {
         bail!(
             "{SUMMARY}\nRead the terms with `respaldo terms` and check the code. If you accept them, run: respaldo terms --accept"
         );
     }
-    eprint!(
-        "{SUMMARY}\nRead the terms with `respaldo terms`.\n\nIf you have read them, have checked the code and accept them, type \"I agree\": "
-    );
-    stderr().flush()?;
-    let mut answer = String::new();
-    stdin().read_line(&mut answer)?;
-    if !agrees(&answer) {
+    warn(format!("{SUMMARY}\nRead the terms with `respaldo terms`.\n"));
+    if !agrees(&ask("If you have read them, have checked the code and accept them, type \"I agree\"", "")?) {
         bail!("not accepted, so nothing was done");
     }
     save(config)

@@ -4,7 +4,7 @@
 Root is only needed to prepare the test: a small disk, a memory limit and a separate user. Respaldo
 itself always runs as that user. Every scenario ends with an official `restic check --read-data`.
 """
-import fcntl, glob, hashlib, http.client, io, json, os, random, re, shutil, signal, socket, sqlite3, stat, subprocess, sys, tarfile, tempfile, threading, time, urllib.parse, zipfile
+import fcntl, glob, hashlib, http.client, http.server, io, json, os, pty, random, re, select, shutil, signal, socket, sqlite3, stat, struct, subprocess, sys, tarfile, tempfile, termios, threading, time, urllib.parse, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.environ.get('RESPALDO_BIN', ROOT + '/target/x86_64-unknown-linux-musl/release')
@@ -27,6 +27,7 @@ class Bench:
         # The test user may not be allowed into the folder of the project.
         self.bin = self.dir + '/bin'
         os.makedirs(self.bin)
+        self.program = self.bin + '/respaldo'
         for program in (BIN + '/respaldo', BIN + '/respaldo-vault', ROOT + '/.bin/restic'):
             shutil.copy(program, self.bin)
 
@@ -44,23 +45,24 @@ class Bench:
     def cleanup(self):
         if self.vault:
             self.vault.kill(), self.vault.wait()
-        for folder in (self.home, self.srv):
-            if os.path.ismount(folder):
-                sh('umount', '-l', folder)
+        for line in reversed(open('/proc/mounts').read().splitlines()):
+            if line.split()[1].startswith(self.dir + '/'):
+                sh('umount', '-l', line.split()[1])
         shutil.rmtree(self.dir, ignore_errors=True)
 
     # Machines
 
-    def spawn(self, args, group=None, **options):
+    def spawn(self, args, group=None, start=lambda: None, **options):
         def become():
+            start()
             if group:
                 group.enter()
             os.setgroups([]), os.setgid(USER), os.setuid(USER)
-        env = {'PATH': self.bin + ':/usr/bin:/bin', 'HOME': self.home}
+        env = {'PATH': self.bin + ':/usr/bin:/bin', 'HOME': self.home, **options.pop('env', {})}
         return subprocess.Popen(args, preexec_fn=become, cwd=self.home, env=env, text=True, **options)
 
     def agent(self, *args, machine='m1', **options):
-        return self.spawn([self.bin + '/respaldo', '--config', f'{self.home}/{machine}/config.toml', *args], **options)
+        return self.spawn([self.program, '--config', f'{self.home}/{machine}/config.toml', *args], **options)
 
     def run(self, *args, code=0, **options):
         p = self.agent(*args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
@@ -173,7 +175,7 @@ class Bench:
         self.check(r.returncode == 0, 'official restic check --read-data' + ('' if r.returncode == 0 else '\n' + (r.stdout + r.stderr)[-900:]))
 
     def stored(self):
-        return sum(e.stat().st_size for d in os.scandir(self.srv + '/apps/me.site/data') for e in os.scandir(d.path))
+        return sum(e.stat().st_size for d in os.scandir(f'{self.srv}/apps/{self.app}/data') for e in os.scandir(d.path))
 
     def restic_snapshots(self):
         return json.loads(self.restic('snapshots', '--json', '--no-lock').stdout)
@@ -230,6 +232,117 @@ class Proxy:
             pass
         for end in (source, target):
             end.close()
+
+
+class Downloads(http.server.BaseHTTPRequestHandler):
+    """The address of a server that also offers this program. What is not a file goes to the vault."""
+
+    RELEASE = b'\x01' * 32  # its public half is in build.sh
+    protocol_version = 'HTTP/1.1'
+
+    @classmethod
+    def open(cls, bench):
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), cls)
+        server.files, server.vault = {}, bench.port
+        server.offer = lambda *args, **wrong: cls.offer(server, *args, **wrong)
+        bench.address = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+    @staticmethod
+    def offer(server, version, program, key=RELEASE, **wrong):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as Key
+        platform = f'linux-{os.uname().machine}'
+        file = {'sha256': hashlib.sha256(program).hexdigest(), 'size': len(program), **wrong}
+        manifest = json.dumps({'version': version, 'files': {platform: file, 'other-system': {'sha256': '0' * 64, 'size': 1}}}, indent=1).encode()
+        signature = Key.from_private_bytes(key).sign(manifest)
+        server.files = {'/download/manifest.json': manifest, '/download/manifest.sig': signature, f'/download/{version}/respaldo-{platform}': program}
+
+    def handle_any(self):
+        body = self.rfile.read(int(self.headers.get('content-length', 0)))
+        if self.path in self.server.files or self.path.startswith('/download/'):
+            content = self.server.files.get(self.path)
+            status, headers = 404 if content is None else 200, {}
+        else:
+            vault = http.client.HTTPConnection('127.0.0.1', self.server.vault)
+            vault.request(self.command, self.path, body, {k: v for k, v in self.headers.items() if k.lower() not in ('host', 'content-length')})
+            answer = vault.getresponse()
+            status, headers, content = answer.status, dict(answer.getheaders()), answer.read()
+        self.send_response(status)
+        for name, value in headers.items():
+            if name.lower() not in ('content-length', 'transfer-encoding', 'date'):
+                self.send_header(name, value)
+        length = headers.get('content-length', len(content or b''))
+        self.send_header('content-length', str(length)), self.end_headers(), self.wfile.write(content or b'')
+
+    do_GET = do_POST = do_HEAD = do_DELETE = handle_any
+
+    def log_message(self, *args):
+        pass
+
+
+class Terminal:
+    """A program in a terminal of 80x24, and what a person would see there."""
+
+    def __init__(self, bench, *args, size=(24, 80), **options):
+        self.mine, theirs = pty.openpty()
+        fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack('HHHH', *size, 0, 0))
+        self.size, self.settings, self.raw, self.theirs = size, termios.tcgetattr(theirs), '', theirs
+        self.cells, self.row, self.column = {}, 0, 0
+        def own():
+            os.setsid(), fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        env = {'TERM': 'xterm-256color', **options.pop('env', {})}
+        self.process = bench.agent(*args, stdin=theirs, stdout=theirs, stderr=theirs, env=env, start=own, **options)
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        rest = ''
+        try:
+            while data := os.read(self.mine, 65536):
+                rest += data.decode(errors='ignore')
+                self.raw += data.decode(errors='ignore')
+                while part := re.match(r'\x1b\[([?>]?[\d;]*)([A-Za-z])|[^\x1b]', rest):
+                    rest = rest[part.end():]
+                    self.show(part[0], part[1], part[2])
+        except OSError:
+            pass
+
+    def show(self, text, numbers, action):
+        if action == 'H':
+            self.row, self.column = [int(n or 1) - 1 for n in (numbers.split(';') + [''])[:2]] if numbers else (0, 0)
+        elif action == 'J' or action in ('h', 'l') and numbers == '?1049':
+            self.cells = {}
+        elif action == 'K':
+            self.cells = {k: v for k, v in self.cells.items() if k[0] != self.row or k[1] < self.column}
+        elif text == '\n':
+            self.row += 1
+        elif text == '\r':
+            self.column = 0
+        elif not action:
+            self.cells[self.row, self.column] = text
+            self.column += 1
+
+    def screen(self):
+        rows = max([row for row, _ in self.cells] or [0]) + 1
+        return '\n'.join(''.join(self.cells.get((row, column), ' ') for column in range(self.size[1])).rstrip() for row in range(rows))
+
+    def expect(self, text, wait=30):
+        limit = time.time() + wait
+        while text not in self.screen():
+            if time.time() > limit:
+                raise SystemExit(f'FAIL {text!r} does not appear in:\n{self.screen()}')
+            time.sleep(.02)
+        time.sleep(.05)  # so that the rest of this screen is there too
+        return self.screen()
+
+    def type(self, text):
+        os.write(self.mine, text.encode())
+
+    def is_restored(self):
+        """The terminal works as before, and what was on the screen before the menu is there again."""
+        while select.select([self.mine], [], [], .2)[0]:  # what it wrote last can come after its end
+            time.sleep(.02)
+        return termios.tcgetattr(self.theirs) == self.settings and self.raw.count('\x1b[?1049h') == self.raw.count('\x1b[?1049l') > 0
 
 
 class MemoryLimit:
@@ -899,9 +1012,9 @@ def schedule(b):
     b.check(cron() == 1 and 'cannot parse' in open(b.home + '/m1/state/cron.log').read(), 'and a configuration with a mistake leaves its reason in cron.log')
     write(config, text), b.run('now', 'site')
 
-    os.chmod(b.bin + '/restic', 0o644)
+    os.chmod(b.bin + '/restic', 0o644), write(config, f'restic = "{b.bin}/restic"\n' + text)
     b.check('FAIL  restic' in b.run('doctor', code=1).out, 'doctor finds a folder where no program may run')
-    os.chmod(b.bin + '/restic', 0o755), b.kill_vault()
+    os.chmod(b.bin + '/restic', 0o755), write(config, text), b.kill_vault()
     t = time.time()
     b.check('does not answer' in b.run('doctor', code=1).out and time.time() - t < 30, 'and a server that is down')
     b.start_vault()
@@ -1351,9 +1464,18 @@ def uploads(b):
     archive = tarfile.open(fileobj=io.BytesIO(r.read()))
     game = archive.extractfile('game.pkg').read()
     b.check(sorted(archive.getnames()) == ['game.pkg', 'photos', 'photos/empty', 'photos/ăî 日.jpg'] and game == b''.join(pieces[1:]) and all(archive.getmember(path).mtime == time_ms / 1000 for path in paths), 'and downloads exactly what was uploaded')
+    config = b.home + '/m1/config.toml'
+    configured = open(config).read()
+    write(config, configured.split('[apps.archives]')[0])
+    shown = lambda *args: [(x['path'], x['size']) for x in json.loads(b.run('files', 'archives', '2', *args, '--unverified', '--json').out)]
+    b.check('--unverified' in b.run('files', 'archives', '2', code=1).err and shown() == [('/game.pkg', 300 << 20), ('/photos', 0)], 'a machine sees it as one folder too, without the app in its configuration')
+    b.check(shown('photos') == shown('/photos') == [('/photos/empty', 0), ('/photos/ăî 日.jpg', 5)], 'and what is in a folder, whichever part has it')
+    b.check([x['backup'] for x in json.loads(b.run('list', 'archives', '--json').out)] == [1, 2] and [[x['backups'] for x in json.loads(b.run('find', 'archives', name, '--json').out)] for name in ('game', 'empty')] == [[[2]], [[2]]], 'its files are found in all its parts')
+    b.check('in the browser' in b.run('diff', 'archives', '1', '2', code=1).err, 'without a signature nothing is compared')
+    b.check('original place' in b.run('restore', 'archives', '2', '--in-place', '--unverified', '--yes', code=1).err, 'it has no place on this machine')
     b.check('--unverified' in b.run('restore', 'archives', '2', '--target', b.home + '/back', code=1).err, 'no machine has signed it, and restore says so')
     b.run('restore', 'archives', '2', '--target', b.home + '/back', '--unverified')
-    b.check(open(b.home + '/back/game.pkg', 'rb').read() == game and open(b.home + '/back/photos/ăî 日.jpg').read() == 'photo', 'with --unverified it does')
+    b.check(open(b.home + '/back/game.pkg', 'rb').read() == game and open(b.home + '/back/photos/ăî 日.jpg').read() == 'photo', 'with --unverified it does'), write(config, configured)
     b.check('limit' in b.owner('GET', archives + '/space')['notice']['text'], 'an upload can go over the limit of the app')
     gone = start(files)['id']
     send(allow(gone), 0, pieces[0]), b.owner('DELETE', f'{archives}/uploads/{gone}')
@@ -1367,6 +1489,50 @@ def uploads(b):
     here = os.listdir(b.srv + '/archives')
     start(files, code=409), b.check(os.listdir(b.srv + '/archives') == here, 'an upload that is refused leaves nothing behind')
     [b.owner('DELETE', f'{archives}/uploads/{id}') for id in five]
+
+
+def upload_once(b):
+    """Files that a machine saves once, without an app in its configuration."""
+    b.app = 'me.archives'
+    b.setup(apps=())
+    proxy = Proxy(b)
+    b.new_machine('m1'), b.link('m1')
+    album, backups = b.home + '/album, 2026', lambda: b.owner('GET', b.app)
+    os.makedirs(album), write(album + '/photo.jpg', 'first'), write(b.home + '/notes', 'x'), os.symlink('album, 2026', b.home + '/link'), sh('chown', '-R', f'{USER}:{USER}', b.home)
+    b.check('cannot open' in b.run('upload', 'notes', 'none', code=1).err, 'if one of the paths is not there, nothing is saved'), b.owner('GET', b.app, code=404)
+    r = json.loads(b.run('upload', 'link', b.home + '/notes', '--label', 'album', '--json').out)
+    made = backups()[0]
+    b.check((r['backup'], r['keep'], made['keep'], made['label'], made['machine']) == (1, True, True, 'album', 'me.m1'), 'the first upload makes the app, and stays')
+    b.run('upload', album)
+    b.check([x['label'] for x in backups()] == ['album', 'album  2026'] and 'album' in b.run('list', 'archives').out, 'without a label it is the name of the first path')
+    show = lambda *args: [x['path'] for x in json.loads(b.run(*args, '--json').out)]
+    b.check(show('files', 'archives', '1') == [album + '/photo.jpg', b.home + '/notes'] and show('find', 'archives', 'photo') == [album + '/photo.jpg'], 'its files can be seen and found')
+    b.check('archives' not in b.run('status').out and 'no app' in b.run('now', 'archives', code=1).err and len(backups()) == 2 and not os.path.exists(b.home + '/m1/state/archives.schedule'), 'it is not an app that is backed up by itself')
+    b.run('restore', 'archives', '1', '--target', b.home + '/back')
+    b.check(open(f'{b.home}/back{album}/photo.jpg').read() == 'first', 'it comes back into a new folder')
+    write(album + '/photo.jpg', 'second'), os.remove(b.home + '/notes')
+    r = json.loads(b.run('restore', 'archives', '1', '--in-place', '--yes', '--json').out)
+    b.run('restore', 'archives', str(r['safety_backup']), '--target', b.home + '/safe')
+    b.check(open(album + '/photo.jpg').read() == 'first' and open(f'{b.home}/safe{album}/photo.jpg').read() == 'second' and os.path.exists(b.home + '/notes'), 'or to where it was, and what was there is saved first')
+
+    [blob(f'{b.home}/video/{i}.bin', 60, i) for i in range(5)], sh('chown', '-R', f'{USER}:{USER}', b.home)
+    count, p = len(backups()), b.agent('upload', 'video', stderr=subprocess.DEVNULL)
+    b.wait_stored(150 * MB, p)
+    b.check(p.poll() is None and len(backups()) == count, 'one that is cut short is not a backup'), p.kill(), p.wait()
+    sent = json.loads(b.run('upload', 'video', '--json').out)['bytes_sent']
+    b.check(sent < 240 * MB and b.stored() < 330 * MB, f'and the next one goes on where it stopped, and sends {sent // MB} of 300 MB')
+
+    proxy.block = b'/keep '
+    p = b.agent('upload', 'notes', stderr=subprocess.PIPE)
+    b.check(proxy.lost.wait(60), 'the connection fails before the backup is kept'), p.terminate()
+    b.check('not kept. Run: respaldo keep archives' in p.communicate(timeout=20)[1] and p.returncode == 1, 'somebody who does not wait hears what is missing'), setattr(proxy, 'block', None)
+
+    b.new_machine('m2'), b.link('m2')
+    b.check('in the panel' in b.run('upload', 'notes', machine='m2', code=1).err and 'respaldo init archives' in b.run('list', 'archives', machine='m2', code=1).err, 'another machine needs the permission of the owner')
+    b.allow('m2', b.app), b.run('init', 'archives', machine='m2'), b.run('restore', 'archives', '1', '--target', b.home + '/other', machine='m2')
+    b.check(open(f'{b.home}/other{album}/photo.jpg').read() == 'first', 'and then it can get the files too')
+    os.chown(b.bin, USER, USER), b.run('uninstall', '--everything', '--yes', machine='m2')
+    b.check(not os.path.exists(b.home + '/m2'), 'nothing of it is left after an uninstall')
 
 
 def change_file(b, path, **values):
@@ -1594,7 +1760,526 @@ def rules(b):
     b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, linking, panel, copied_key, retention, space, databases, schedule, full_disk, full_server, slow_connection, restore, rules, files, uploads, damaged, offsite)}
+FAKE_CRONTAB = '''#!/bin/sh
+file=$HOME/crontab
+case $1 in
+    -l) [ -f "$file" ] || { echo "no crontab for me" >&2; exit 1; }; cat "$file" ;;
+    -) cat >"$file" ;;
+esac
+'''
+# Only works with the right password, and never sees it on its command line.
+FAKE_MYSQLDUMP = '''#!/bin/sh
+for option in "$@"; do case $option in --defaults-file=*) grep -q 'password = "it.s \\\\"hushed\\\\""' "${option#*=}" && echo "-- a dump" && exit; esac; done
+echo "Access denied" >&2; exit 1
+'''
+
+
+def program(path, text):
+    write(path, text), os.chmod(path, 0o755)
+
+
+def apps(b):
+    """Apps that are added, changed and removed in scripts, and with answers on a terminal."""
+    program(b.bin + '/crontab', FAKE_CRONTAB), program(b.bin + '/mysqldump', FAKE_MYSQLDUMP)
+    shop, blog, addon, config = b.home + '/shop', b.home + '/public_html', b.home + '/public_html/blog.com', b.home + '/m1/'
+    files = {
+        shop: ['artisan', 'composer.lock', 'vendor/x', 'node_modules/x', 'storage/framework/views/x', 'storage/app/photo.jpg', 'public/index.php'],
+        blog: ['wp-includes/version.php', 'wp-content/cache/x', 'wp-content/uploads/photo.jpg', 'index.php'], addon: ['index.php'],
+    }
+    for folder, names in files.items():
+        for name in names:
+            os.makedirs(os.path.dirname(f'{folder}/{name}'), exist_ok=True), write(f'{folder}/{name}', 'x')
+    write(shop + '/.env', 'APP_NAME=$(touch hacked)\nDB_CONNECTION=sqlite\n'), os.makedirs(shop + '/database')
+    sqlite3.connect(shop + '/database/database.sqlite').executescript('CREATE TABLE t (a); INSERT INTO t VALUES (1);')
+    write(blog + '/wp-config.php', "<?php\n// define('DB_NAME', 'old');\ndefine( 'DB_NAME', 'me_blog' );\ndefine( 'DB_USER', 'me' );\ndefine( 'DB_PASSWORD', 'it\\'s \"hushed\"' );\ndefine( 'DB_HOST', 'localhost' );\n")
+    link = b.home + '/link'
+    os.symlink('shop', link)
+    b.setup(apps=(('m1', 'site'),)), write(b.home + '/crontab', 'MAILTO=me\n0 1 * * * other  \n'), sh('chown', '-R', f'{USER}:{USER}', b.home)
+    before = open(config + 'config.toml').read()
+
+    add = lambda *args, **options: b.run('add', *args, **options)
+    r = add('shop', '--path', link, '--at', '03:00', '--json')
+    app = json.loads(r.out)
+    b.check(app['paths'] == [link] and app['databases'] == [link + '/database/database.sqlite'] and app['cron'] == 'installed', 'a link stays as it was written, and the database of Laravel is found')
+    b.check(app['exclude'] == [link + '/storage/framework/views/*', link + '/vendor'], 'caches are left out, and packages only if a lock file describes them')
+    crontab = open(b.home + '/crontab').read()
+    b.check(crontab.startswith('MAILTO=me\n0 1 * * * other  \n*/5 * * * * ') and crontab.count('\n') == 3, 'the crontab has one more line')
+    b.run('now', 'shop')
+    listed = {x['path'].replace(shop + '/', ''): x['type'] for x in json.loads(b.run('files', 'shop', '--json').out)}
+    b.check({'.env', 'storage', 'node_modules', 'respaldo-databases/database.sqlite'} <= set(listed) and 'vendor' not in listed, 'the backup has what the link leads to, also .env')
+    b.check(not os.path.exists(b.home + '/hacked') and not os.path.exists(shop + '/hacked'), 'what is in .env is never run')
+
+    r = add('blog', '--path', blog, '--at', '03:00', '--at', '15:00')
+    secret = config + 'databases/blog.me-blog'
+    b.check(stat.S_IMODE(os.stat(secret).st_mode) == 0o600 and 'hushed' in open(secret).read(), 'the password of WordPress is in a private file')
+    b.check('hushed' not in open(config + 'apps/blog.toml').read() + r.out + r.err, 'and nowhere else')
+    b.check(open(b.home + '/crontab').read() == crontab, 'the crontab line is there only once')
+    os.chmod(b.home + '/crontab', 0o200)
+    r = add('unread', '--path', addon, '--at', '03:00', '--json')
+    b.check(json.loads(r.out)['cron'] == 'missing' and '*/5 * * * *' in r.err and open(b.home + '/crontab').read() == crontab, 'a crontab that cannot be read is not written, and the line is shown')
+    os.chmod(b.home + '/crontab', 0o600), b.run('remove', 'unread', '--yes')
+    b.run('now', 'blog')
+    b.check(open(config + 'config.toml').read() == before, 'config.toml is never written')
+    b.check(b.owner('GET', 'overview?account=me') and [a['backups']['choice']['at'] for a in b.owner('GET', 'overview?account=me')['apps'] if a['id'] == 'me.blog'] == [['03:00', '15:00']], 'the panel knows the times')
+
+    b.check('already there' in add('site', '--path', shop, code=1).err and 'already there' in add('shop', '--path', shop, code=1).err, 'a name is used once')
+    b.check('not a valid app name' in add('My Shop', '--path', shop, code=1).err and '--path' in add('x', code=1).err, 'a wrong name or nothing to back up is refused')
+    b.run('edit', 'blog', '--exclude', 'none', '--database', 'none')
+    b.check('exclude = []' in open(config + 'apps/blog.toml').read() and 'databases.' not in open(config + 'apps/blog.toml').read(), 'an app can be changed')
+    b.check('only you change' in b.run('edit', 'site', '--exclude', 'x', code=1).err, 'one in config.toml only by its owner')
+    b.check('Repair' in add('broken', '--path', addon, '--database', 'mysql:none', '--no-cron', code=1).out, 'what does not work is told at once'), b.run('remove', 'broken', '--yes')
+    write(config + 'apps/site.toml', f'paths = ["{shop}"]\n'), os.chown(config + 'apps/site.toml', USER, USER)
+    b.check('Remove one of them' in b.run('status', code=1).err, 'an app in both places is a mistake that is told'), os.remove(config + 'apps/site.toml')
+    b.check('--yes' in b.run('remove', 'blog', code=1, stdin=subprocess.DEVNULL).err and os.path.exists(config + 'apps/blog.toml'), 'nothing is removed without a yes')
+    b.run('remove', 'blog', '--yes')
+    b.check(not os.path.exists(config + 'apps/blog.toml') and len(b.owner('GET', 'me.blog')) == 1, 'an app that is removed keeps its backups')
+    b.owner('DELETE', 'me.blog')
+    b.check('nothing was added' in add('blog', '--path', blog, code=1).err and not glob.glob(config + 'apps/blog*') + glob.glob(config + 'databases/blog*'), 'if the server refuses it, nothing is left behind'), b.owner('POST', 'me.blog/back')
+    b.kill_vault()
+    down = b.agent('add', 'late', '--path', addon, stderr=subprocess.PIPE)
+    time.sleep(1), b.check(down.poll() is None, 'without the server nothing is added yet'), down.kill(), down.wait(), b.start_vault()
+    os.path.exists(config + 'apps/late.toml') and os.remove(config + 'apps/late.toml')
+
+    t = Terminal(b, 'add')
+    seen = t.expect('Which one?')
+    b.check('WordPress  ' + blog in seen and 'Site       ' + addon in seen and shop not in seen, 'on a terminal it shows what it found, without what is backed up already')
+    t.type(str(seen.splitlines().index(next(line for line in seen.splitlines() if line.endswith(blog))) + 1) + '\r')
+    for question, answer in (('A name', 'news'), ('Leave out', ''), ('Databases', ''), ('When', '04:00'), ('Start the backups', ''), ('Make a backup now', 'yes')):
+        t.expect(question), t.type(answer + '\r')
+    t.expect('Backup 1')
+    b.check(t.process.wait(20) == 0 and 'hushed' not in t.raw, 'and with a few answers the first backup is made')
+
+    for last in ('\x03', 'it\'s "hushed"\r'):
+        t = Terminal(b, 'edit', 'news')
+        for question, answer in (('Files and folders', ''), ('Leave out', ''), ('Databases', 'mysql:other'), ('When', ''), ('User of other', 'me')):
+            t.expect(question), t.type(answer + '\r')
+        t.expect('Password:'), t.type(last)
+        if last == '\x03':
+            b.check(t.process.wait(10) == 1 and termios.tcgetattr(t.theirs) == t.settings, 'Ctrl+C at a password leaves a terminal that shows what is typed')
+    t.expect('Server ['), t.type('\r'), t.expect('Start the backups'), t.type('no\r'), t.expect('Make a backup now'), t.type('no\r')
+    b.check(t.process.wait(20) == 0 and 'hushed' not in t.raw and 'hushed' in open(config + 'databases/news.other').read(), 'a password that is typed does not show')
+
+
+def many_apps(b):
+    """Apps do not get into each other's way."""
+    program(b.bin + '/mysqldump', '#!/bin/sh\nfor o in "$@"; do case $o in --defaults-file=*) cat "${o#*=}";; esac; done\necho "-- dump"\n')
+    os.makedirs(b.home + '/data'), b.setup()
+    secrets, sites = b.home + '/m1/databases', {'one': ('eu-main', 'host-one'), 'two': ('main', 'host-two')}
+    for folder, (database, host) in sites.items():
+        os.makedirs(f'{b.home}/{folder}'), write(f'{b.home}/{folder}/.env', f'DB_CONNECTION=mysql\nDB_HOST={host}\nDB_DATABASE={database}\nDB_USERNAME=me\nDB_PASSWORD=x\n')
+    sh('chown', '-R', f'{USER}:{USER}', b.home)
+    add = lambda name, *folders, **options: b.run('add', name, *(x for f in folders for x in ('--path', f'{b.home}/{f}')), '--no-cron', '--json', **options)
+    add('shop', 'one'), add('shop-eu', 'two'), b.run('now', 'shop'), b.run('restore', 'shop', '--target', b.home + '/back')
+    b.check('host-one' in open(b.home + '/back/respaldo-databases/eu-main.sql').read(), 'each app has the login of its own database')
+    b.run('remove', 'shop-eu', '--yes'), b.run('now', 'shop'), b.check(os.listdir(secrets) == ['shop.eu-main'], 'and removing one leaves the others')
+    b.run('edit', 'shop', '--database', 'none', '--no-cron'), b.check(os.listdir(secrets) == [], 'a password that is not needed any more is removed')
+
+    for name in ('three', 'four'):
+        os.makedirs(f'{b.home}/{name}/database'), write(f'{b.home}/{name}/artisan', ''), write(f'{b.home}/{name}/.env', 'DB_CONNECTION=sqlite\n')
+        sqlite3.connect(f'{b.home}/{name}/database/database.sqlite').executescript('CREATE TABLE t (a);')
+    sh('chown', '-R', f'{USER}:{USER}', b.home)
+    b.check(json.loads(add('both', 'three', 'four').out)['databases'] == [f'{b.home}/{name}/database/database.sqlite' for name in ('three', 'four')], 'two databases with the same name are both backed up')
+    b.run('add', 'only', '--database', 'mysql:shop', '--no-cron')
+    b.check('nothing to back up' in b.run('edit', 'only', '--database', 'none', code=1).err, 'an app cannot become empty'), b.run('now', 'site')
+
+    comma = b.home + '/Shop, Inc'
+    os.makedirs(comma + '/vendor'), write(comma + '/composer.lock', ''), write(comma + '/vendor/x', ''), sh('chown', '-R', f'{USER}:{USER}', comma)
+    add('comma', 'Shop, Inc')
+    os.makedirs(b.home + '/twin'), write(b.home + '/twin/.env', open(b.home + '/one/.env').read().replace('host-one', 'host-twin')), sh('chown', '-R', f'{USER}:{USER}', b.home)
+    add('twins', 'one', 'twin')
+    for name, has in (('comma', comma + '/vendor'), ('twins', 'databases/twins.eu-main-2')):
+        file = f'{b.home}/m1/apps/{name}.toml'
+        before = open(file).read()
+        t = Terminal(b, 'edit', name)
+        for question in ('Files and folders', 'Leave out', 'Databases', 'When'):
+            t.expect(question), t.type('\r')
+        t.expect('Start the backups'), t.type('no\r'), t.expect('Make a backup now'), t.type('no\r')
+        b.check(t.process.wait(20) == 0 and open(file).read() == before and has in before, f'Enter alone changes nothing in {name}')
+    b.check('host-twin' in open(secrets + '/twins.eu-main-2').read(), 'also with a comma in a name, or two databases that have the same one')
+
+    for n in range(6):
+        both = [b.agent('add', f'x{n}', '--path', b.home + '/data', '--no-cron', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(2)]
+        codes = sorted(p.wait() for p in both)
+        if codes != [0, 1] or not os.path.exists(f'{b.home}/m1/apps/x{n}.toml'):
+            raise SystemExit(f'[{b.name}] FAIL two at once: {codes}')
+    b.check(True, 'of two that add the same app at once, one does it')
+    with open(b.home + '/m1/state/respaldo.add') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        b.check('another app is being added now' in add('later', 'data', code=1).err, 'and the other one waits for its turn')
+    b.run('now', 'x0')
+
+
+def in_place(b):
+    """Files go back where they were, and nothing is lost by that."""
+    data = b.home + '/data'
+    files = lambda: {name: open(f'{data}/{name}').read() for name in sorted(os.listdir(data)) if not name.startswith('live')}
+    for name in ('a', 'b', 'c [1]'):
+        os.makedirs(data, exist_ok=True), write(f'{data}/{name}', 'first')
+    sqlite3.connect(data + '/live.sqlite').executescript('CREATE TABLE t (a); INSERT INTO t VALUES (1);')
+    b.setup(), b.run('now', 'site')
+    config = b.home + '/m1/config.toml'
+    write(config, open(config).read() + f'[apps.site.databases.live]\ntype = "sqlite"\npath = "{data}/live.sqlite"\n'), b.run('now', 'site')
+    b.check('--in-place' in b.run('restore', 'site', code=1, stdin=subprocess.DEVNULL).err, 'a script has to say where to')
+
+    write(data + '/a', 'second'), os.remove(data + '/b'), write(data + '/new', 'new')
+    r = b.run('restore', 'site', '2', '--in-place', code=1, stdin=subprocess.DEVNULL)
+    b.check('--yes' in r.err and data + '/a' in r.err and data + '/c' not in r.err and files()['a'] == 'second' and len(b.backups()) == 2, 'it shows what would be overwritten, and does nothing without a yes')
+    r = json.loads(b.run('restore', 'site', '2', '--in-place', '--yes', '--json').out)
+    b.check(r['overwritten'] == [data + '/a'] and files() == {'a': 'first', 'b': 'first', 'c [1]': 'first', 'new': 'new'}, 'files come back to their place, and new ones stay')
+    b.run('restore', 'site', str(r['safety_backup']), '--target', b.home + '/safe', '--only', data + '/a')
+    b.check(b.backups()[2]['label'] == 'before a restore' and open(f'{b.home}/safe{data}/a').read() == 'second', 'what was overwritten is in a backup that was made before')
+    b.check('cp ' in r['import'][0] and [os.listdir(x + '/respaldo-databases') for x in glob.glob(b.home + '/respaldo-site-2*')] == [['live.sqlite']], 'the database is a file, with the command to use it')
+    b.check(subprocess.run(r['import'][0], shell=True).returncode == 0 and os.path.exists(data + '/live.sqlite.restored'), 'and that command works')
+
+    b.run('restore', 'site', '1', '--target', b.home + '/odd', '--only', data + '/c [1]')
+    b.check(os.listdir(b.home + '/odd' + data) == ['c [1]'], 'a name with brackets is no pattern')
+    os.remove(data + '/b'), os.remove(data + '/a')
+    r = json.loads(b.run('restore', 'site', '2', '--in-place', '--yes', '--json', '--only', data + '/b').out)
+    b.check(r['safety_backup'] is None and 'b' in files() and 'a' not in files(), 'one file alone, and no backup if nothing is overwritten')
+    b.check('fits' in b.run('restore', 'site', '1', '--in-place', '--yes', '--only', '/etc/passwd', code=1).err, 'only what is in the backup')
+
+    os.symlink('a', data + '/link'), b.run('now', 'site')
+    os.remove(data + '/link'), write(data + '/link', 'a file now')
+    r = json.loads(b.run('restore', 'site', '--in-place', '--yes', '--json').out)
+    b.check(r['overwritten'] == [data + '/link'] and os.readlink(data + '/link') == 'a', 'a file where a link was counts as overwritten')
+    b.run('restore', 'site', str(r['safety_backup']), '--target', b.home + '/safe2')
+    b.check(open(f'{b.home}/safe2{data}/link').read() == 'a file now', 'and is in the backup before')
+
+    sqlite3.connect(data + '/live.sqlite').executescript('INSERT INTO t VALUES (2);')
+    live = open(data + '/live.sqlite', 'rb').read()
+    r = b.run('restore', 'site', '1', '--in-place', '--yes', code=1)
+    b.check('nothing was restored' in r.err and data + '/live.sqlite' in r.err and open(data + '/live.sqlite', 'rb').read() == live and not os.path.exists(data + '/a'), 'a file that no backup would have, such as a database in use, is not overwritten')
+
+
+def no_surprises(b):
+    """What a restore to the original place must not do, whatever somebody types or wherever it is stopped."""
+    data = b.home + '/data'
+    read = lambda name='a': open(f'{data}/{name}').read()
+    own = lambda: sh('chown', '-R', f'{USER}:{USER}', b.home)
+    for name in ('a', 'was-file', 'empty/keep'):
+        os.makedirs(os.path.dirname(f'{data}/{name}'), exist_ok=True), write(f'{data}/{name}', 'first')
+    os.remove(data + '/empty/keep'), b.setup(), b.run('now', 'site')
+    write(data + '/a', 'broken'), write(data + '/empty/new', 'new')
+    r = [b.run('restore', 'site', '--in-place', '--yes') for _ in range(2)]
+    b.check(read() == 'first' and 'To undo this restore: respaldo restore site 2 --in-place' in r[0].err and len(b.backups()) == 2, 'the same command again does not bring back what was there before, and nothing is in the way of a folder')
+    b.run('restore', 'site', '2', '--in-place', '--yes'), b.check(read() == 'broken', 'only its number does')
+    b.check('only a restore' in b.run('now', 'site', '--label', 'before a restore', code=1).err, 'nobody else can use that label')
+    for place in (('--target', b.home + '/none'), ('--in-place', '--yes')):
+        for only in (data + '/typo', '*.nothing', data + '/caf\ufffd'):
+            r = b.run('restore', 'site', *place, '--only', only, code=None)
+            b.check(r.returncode and ('nothing in backup 1 fits' in r.err or 'not UTF-8' in r.err) and not os.path.exists(b.home + '/none') and read() == 'broken', f'{place[0]} --only {only}: nothing came back, so that is a failure')
+    os.remove(data + '/was-file'), os.makedirs(data + '/was-file/x'), own()
+    b.check('folders now' in b.run('restore', 'site', '--in-place', '--yes', code=1).err and read() == 'broken' and stat.S_IMODE(os.stat(data + '/was-file').st_mode) == 0o755, 'a folder where the backup has a file is told before anything changes')
+    shutil.rmtree(data + '/was-file')
+
+    t = Terminal(b, 'restore', 'site', '1', '--in-place')
+    t.expect('yes or no'), t.type('\x03')
+    b.check(t.process.wait(10) != 0 and read() == 'broken', 'Ctrl+C at the question ends it')
+    os.remove(data + '/a')
+    t = Terminal(b, 'restore', 'site', '1', '--in-place')
+    t.expect('This is backup 1 of'), t.expect('No file is overwritten'), t.expect('yes or no'), write(data + '/a', 'meanwhile'), own(), t.type('yes\r')
+    number = len(b.backups())
+    b.check(t.process.wait(60) == 0 and read() == 'first' and b.backups()[-1]['label'] == 'before a restore' and len(b.backups()) > number - 1, 'a file that comes during the question')
+    b.run('restore', 'site', str(b.backups()[-1]['backup']), '--target', b.home + '/safe')
+    b.check(open(f'{b.home}/safe{data}/a').read() == 'meanwhile', 'is in the backup that is made first')
+
+    proxy, link = Proxy(b), b.home + '/m1/link.toml'
+    text = open(link).read()
+    write(link, text.replace(f':{b.port}', f':{b.address}')), write(data + '/a', 'second')
+    back = ('restore', 'site', '1', '--in-place', '--yes')
+    for sign, block, args in ((signal.SIGINT, b'/run/begin', back), (signal.SIGTERM, b'/backups', back), (signal.SIGINT, b'/run/begin', ('now', 'site'))):
+        proxy.block = block
+        p = b.agent(*args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert proxy.lost.wait(30)
+        proxy.lost.clear(), p.send_signal(sign)
+        b.check('stopped' in p.communicate(timeout=10)[1] and p.returncode == 1 and read() == 'second', f'{sign.name} while the server does not answer {block.decode()}: {args[0]} stops, and overwrites nothing')
+    write(link, text)
+    b.address = b.port
+
+    # Another machine that has the same app has other folders.
+    other = b.home + '/other'
+    os.makedirs(other), write(other + '/keys', 'of m2'), b.new_machine('m3', f'[apps.site]\npaths = ["{other}"]\n')
+    b.link('m3'), b.allow('m3'), b.run('init', 'site', machine='m3'), b.run('now', 'site', machine='m3'), b.run('init', 'site')
+    write(other + '/keys', 'of m1'), own()
+    r = b.run('restore', 'site', '--in-place', '--yes', code=1)
+    b.check('me.m3' in r.err and other in r.err and open(other + '/keys').read() == 'of m1', 'a script does not write into folders that this app does not have here')
+    t = Terminal(b, 'restore', 'site', '--in-place')
+    b.check('do not belong to site' in t.expect('yes or no'), 'a person is told'), t.type('yes\r')
+    b.check(t.process.wait(60) == 0 and open(other + '/keys').read() == 'of m2', 'and can confirm it')
+    write(data + '/\x1b]0;x\x07', 'x'), own(), os.chown(data + '/\x1b]0;x\x07', 0, 0), os.chmod(data + '/\x1b]0;x\x07', 0o600)
+    r = b.run('now', 'site', code=3)
+    b.check(']0;x' in r.err and '\x1b' not in r.err and '\x07' not in r.err, 'the name of a file that cannot be read does not control the terminal'), os.remove(data + '/\x1b]0;x\x07')
+    odd = data + '/closed/\x1b]0;x\x07'
+    os.makedirs(data + '/closed'), write(odd, 'x'), own(), b.run('now', 'site'), os.remove(odd), os.chown(data + '/closed', 0, 0)
+    r = b.run('restore', 'site', '--in-place', '--yes', '--only', data + '/closed', code=1)
+    b.check(']0;x' in r.err and '\x1b' not in r.err and '\x07' not in r.err, 'neither does one that cannot be written'), shutil.rmtree(data + '/closed')
+    os.makedirs((data + '/dir').encode() + b'\xe9'), write((data + '/dir').encode() + b'\xe9/caf\xe9', 'x'), own(), b.run('now', 'site')
+    r = b.run('restore', 'site', '--in-place', '--yes', code=1)
+    b.check('not UTF-8' in r.err and read() == 'second', 'a name that is not UTF-8 cannot be checked, so nothing is overwritten')
+    b.run('restore', 'site', '--target', b.home + '/names')
+    b.check(os.listdir((f'{b.home}/names{data}/dir').encode() + b'\xe9') == [b'caf\xe9'], 'into a new folder it comes back')
+
+
+def links(b):
+    """Paths that are links, or are below one, and lead to another place after every release."""
+    site = b.home + '/site'
+    for name in ('releases/1/alpha', 'releases/1/cache/junk', 'releases/2/beta', 'releases/2/cache/junk', 'releases/2/logs/junk', 'plain/gamma', 'plain/one/cache/junk'):
+        os.makedirs(os.path.dirname(f'{site}/{name}'), exist_ok=True), write(f'{site}/{name}', 'first')
+    write(site + '/releases/2/.respaldoignore', '/logs\n')
+    [sqlite3.connect(f'{site}/{name}/live.db').executescript('CREATE TABLE t (a);') for name in ('releases/1', 'releases/2', 'plain')]
+    def release(name):
+        os.path.islink(site + '/current') and os.remove(site + '/current')
+        os.symlink(name, site + '/current')
+    release('releases/1'), os.symlink('site', b.home + '/above')
+    b.setup(apps=(('m1', 'site'),))
+    way, current, config = b.home + '/above/plain', site + '/current', b.home + '/m1/config.toml'
+    text = f'state_dir = "state"\n[apps.site]\npaths = ["{current}/", "{way}"]\nexclude = ["{current}/cache", "{b.home}/above/*/one/cache"]\n'
+    write(config, text + ''.join(f'[apps.site.databases.{name}]\ntype = "sqlite"\npath = "{path}/live.db"\n' for name, path in (('current', current), ('plain', site + '/plain'))))
+    find = lambda name: [(x['path'].replace(b.home, ''), x['backups']) for x in json.loads(b.run('find', 'site', name, '--json').out)]
+    b.run('now', 'site')
+    b.check(find('alpha') == [('/site/releases/1/alpha', [1])] and find('gamma') == [('/above/plain/gamma', [1])], 'a backup has what a link leads to')
+    release('releases/2'), b.run('now', 'site')
+    b.check(find('beta') == [('/site/releases/2/beta', [2])] and find('alpha') == [('/site/releases/1/alpha', [1])], 'and after a release that of the new one')
+    b.check(find('cache') == [] and find('junk') == [] and find('live.db') == [], 'what is left out by the name of the link, in .respaldoignore or as a database, is left out where it leads')
+    names = {x['path'] for x in json.loads(b.run('files', 'site', '--json').out)}
+    b.check({'respaldo-databases/current.sqlite', 'respaldo-databases/plain.sqlite', way + '/gamma'} <= names, 'the databases are there as dumps')
+
+    os.remove(site + '/releases/1/alpha'), write(site + '/releases/2/beta', 'second')
+    b.run('restore', 'site', '1', '--in-place', '--yes')
+    b.check(open(site + '/releases/1/alpha').read() == 'first' and open(site + '/releases/2/beta').read() == 'second', 'a release goes back to its own folder, and not over the one in use')
+    write(site + '/releases/1/alpha', 'second')
+    safe = json.loads(b.run('restore', 'site', '1', '--in-place', '--yes', '--json').out)['safety_backup']
+    b.run('restore', 'site', str(safe), '--target', b.home + '/safe')
+    b.check(open(site + '/releases/1/alpha').read() == 'first' and [open(f'{b.home}/safe{site}/releases/{name}').read() for name in ('1/alpha', '2/beta')] == ['second', 'second'], 'what it overwrites there is saved first, beside what is in use')
+    count = len(b.backups())
+    release('releases/3')
+    b.check('leads nowhere' in b.run('now', 'site', code=1).err and len(b.backups()) == count, 'a link that leads nowhere is no backup')
+    b.check(f'{current}' in b.run('doctor', 'site', code=1).out, 'and doctor says so')
+
+
+def search(b):
+    """What is in the backups, without restoring them."""
+    data = b.home + '/data'
+    for name in ('index.php', 'uploads/photo.jpg', 'uploads/\x1b[2Jx'):
+        os.makedirs(os.path.dirname(f'{data}/{name}'), exist_ok=True), write(f'{data}/{name}', 'first')
+    b.setup(), b.run('now', 'site')
+    write(data + '/index.php', 'second version'), os.remove(data + '/uploads/photo.jpg'), write(data + '/new.php', 'x'), b.run('now', 'site'), b.run('now', 'site')
+    show = lambda *args: json.loads(b.run(*args, '--json').out)
+    names = lambda *args: [x['path'].replace(data, '') for x in show('files', 'site', *args)]
+    b.check(names('1') == ['/index.php', '/uploads'] and names('1', 'uploads') == names('1', data + '/uploads') == ['/uploads/\x1b[2Jx', '/uploads/photo.jpg'], 'the files of a backup, one folder at a time')
+    b.check(names() == ['/index.php', '/new.php', '/uploads'], 'without a number those of the last one')
+    text = b.run('files', 'site', '1', 'uploads').out
+    b.check('photo.jpg' in text and '\x1b' not in text, 'a name cannot control the terminal')
+    b.check('nothing like that' in b.run('files', 'site', '1', 'none', code=1).err and 'no backup 9' in b.run('files', 'site', '9', code=1).err, 'what is not there is told')
+    b.check([(x['size'], x['backups']) for x in show('find', 'site', 'INDEX')] == [(5, [1]), (14, [2, 3])], 'every version of a file, with its backups')
+    b.check(show('find', 'site', '*.jpg')[0]['backups'] == [1] and show('find', 'site', 'none') == [], 'a pattern works too')
+    b.check(show('diff', 'site', '1', '2') == [{'path': data + '/' + p, 'change': c} for p, c in (('index.php', 'changed'), ('new.php', 'new'), ('uploads/photo.jpg', 'removed'))], 'what changed between two backups')
+    b.check('Nothing changed' in b.run('diff', 'site', '2', '3').out, 'or that nothing did')
+    b.check(b.stored() and len(b.backups()) == 3, 'looking changes nothing')
+
+
+def update(b):
+    """The program replaces itself, and whatever goes wrong, the backup is still made."""
+    b.small_disk(b.home, 700), os.makedirs(b.home + '/data'), write(b.home + '/data/f.txt', 'x')
+    server = Downloads.open(b)
+    b.setup()
+    real, folder, state = open(b.program, 'rb').read(), b.home + '/bin', b.home + '/m1/state/'
+    assert 'made without' not in b.run('update', code=None).err, 'the update scenario needs the programs of tests/e2e/build.sh'
+
+    def build(version, *changes):
+        """The same program as if it was another version, with changes of the same length."""
+        # Not in an address such as 127.0.0.1. Right before or after it can be a digit of another text.
+        new = re.sub(rb'(?<!\.)0\.0\.1(?!\.)', version.encode(), real)
+        for old, other in changes:
+            assert len(old) == len(other) and old in new
+            new = new.replace(old, other)
+        return new
+    os.makedirs(folder), shutil.copy(b.program, folder), sh('chown', '-R', f'{USER}:{USER}', b.home)
+    b.program = folder + '/respaldo'
+    version = lambda: b.run('--version').out.split()[1]
+    in_12_hours = time.strftime('%H:%M', time.localtime(time.time() + 12 * 3600))
+    config = b.home + '/m1/config.toml'
+    write(config, open(config).read().replace('[apps.site]', f'[apps.site]\nat = ["{in_12_hours}"]'))
+    log = lambda: open(state + 'respaldo.log').read()
+
+    def next_day(code=0):
+        """Cron starts the program on the next day, when a backup is due."""
+        known = json.load(open(state + 'respaldo.update')) if os.path.exists(state + 'respaldo.update') else {}
+        write(state + 'respaldo.update', json.dumps({**known, 'checked': 0})), write(state + 'site.schedule', '{"done": 0, "tried": 0, "failures": 0, "running": false}')
+        os.path.exists(state + 'respaldo.log') and os.remove(state + 'respaldo.log')
+        before = len(b.backups())
+        b.run('tick', code=code)
+        return len(b.backups()) - before
+
+    good = build('0.0.2')
+    for what, says, offer in [
+        ('nobody offers one', 'no update: ', lambda: server.files.clear()),
+        ('another key signed it', 'did not sign', lambda: server.offer('0.0.2', good, key=b'\x02' * 32)),
+        ('the download is not the signed one', 'is damaged', lambda: server.offer('0.0.2', good, sha256='a' * 64)),
+        ('the download is too long', 'larger than', lambda: server.offer('0.0.2', good, size=len(good) - 1)),
+        ('it is older', 'older than 0.0.1', lambda: server.offer('0.0.0', good)),
+        ('it does not work here', 'does not work here', lambda: server.offer('0.0.2', b'#!/bin/sh\nexit 1\n')),
+        ('it is not a program', 'does not start', lambda: server.offer('0.0.2', b'x' * 1000)),
+    ]:
+        offer()
+        made = next_day()
+        b.check(made == 1 and says in log() and version() == '0.0.1' and os.listdir(folder) == ['respaldo'], f'{what}: no update, but the backup')
+    server.offer('0.0.2', good), os.chmod(folder, 0o555)
+    b.check(next_day() == 1 and 'cannot write into' in log(), 'the folder does not allow it: the same'), os.chmod(folder, 0o755)
+    leave_free(b.home, 120)
+    b.check(next_day() == 1 and 'not enough space' in log() and version() == '0.0.1', 'there is not enough space: the same'), os.remove(b.home + '/filler')
+    with open(state + 'site.lock') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX), b.check('already running' in b.run('update', code=1).err and version() == '0.0.1', 'never in the middle of a backup')
+
+    b.check(next_day() == 1 and version() == '0.0.2' and 'updated from 0.0.1 to 0.0.2' in log(), 'a good version is installed, and makes the backup')
+    b.check(open(folder + '/respaldo.old', 'rb').read() == real and json.load(open(state + 'respaldo.update'))['trial'] is None, 'the old one is kept, and the new one has passed its trial')
+    b.run('tick'), b.check('newest' in b.run('update').out, 'and that is all')
+
+    server.offer('0.0.3', build('0.0.3', (b'/run/begin', b'/run/begiX')))
+    b.check(next_day() == 1 and version() == '0.0.2' and 'back from 0.0.3' in log(), 'its first backup fails: the old version comes back, and makes it')
+    b.check(next_day() == 1 and version() == '0.0.2' and 'back from 0.0.3' in log(), 'the first time it can have been the machine, so it is tried once more')
+    b.check(next_day() == 1 and version() == '0.0.2' and '0.0.3' not in log(), 'and then not again')
+    server.offer('0.0.4', build('0.0.4', (b'respaldo.log', b'respaldo/log')))
+    b.check(next_day(code=1) == 0 and version() == '0.0.4', 'a version that dies before its first backup')
+    b.check('back from 0.0.4' in b.run('tick').err and version() == '0.0.2', 'is replaced when cron starts it again')
+    known = json.load(open(state + 'site.schedule'))
+    write(state + 'site.schedule', json.dumps({**known, 'tried': known['tried'] - 3600})), b.run('tick')
+    b.check(len(b.backups()) == 14, 'and the backup is made after the usual pause')
+
+    server.offer('0.0.5', build('0.0.5'))
+    b.check(json.loads(b.run('update', '--json').out) == {'version': '0.0.5', 'updated': True} and version() == '0.0.5', 'it can be updated by hand')
+    write(b.home + '/m1/passwords/site', 'wrong'), write(state + 'site.schedule', '{"done": 0, "tried": 1, "failures": 2, "running": false}')
+    b.run('now', 'site', code=1), b.check(version() == '0.0.5', 'an app that failed before the update says nothing about it')
+
+
+def install(b):
+    """One line installs the program without root, and one command takes it away again."""
+    os.makedirs(b.home + '/data'), write(b.home + '/data/f.txt', 'x')
+    server = Downloads.open(b)
+    b.setup()
+    real, key = open(b.program, 'rb').read(), re.search('RELEASE_KEY=(.*)', open(ROOT + '/tests/e2e/build.sh').read())[1]
+    script = open(ROOT + '/scripts/install.sh').read().replace('{{SERVER}}', f'http://127.0.0.1:{b.address}').replace('{{RELEASE_KEY}}', key)
+
+    def offer(**wrong):
+        server.offer('0.0.1', real, **wrong)
+        server.files['/install'] = script.encode()
+
+    def run(command, name, **options):
+        home = f'{b.home}/{name}'
+        os.makedirs(home, exist_ok=True), os.chown(home, USER, USER)
+        p = b.spawn(['sh', '-c', command.format(f'http://127.0.0.1:{b.address}/install')], env={'HOME': home}, start=os.setsid, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **options)
+        p.out = p.communicate()[0]
+        return p, home + '/.local/bin/respaldo'
+
+    offer()
+    p, path = run('curl -fsSL {} | dash', 'u1')
+    b.check(p.returncode == 0 and 'link http://127.0.0.1' in p.out and 'was not checked' not in p.out and open(path, 'rb').read() == real, 'curl and dash install it, after a check of the signature')
+    b.check('.profile' in p.out and 'terms --accept' in p.out, 'and say what comes next')
+    tools = b.dir + '/busybox'  # nothing but busybox: no curl, no openssl
+    os.makedirs(tools), sh(shutil.which('busybox'), '--install', '-s', tools)
+    p, path = run(f'PATH={tools}; wget -q -O - {{}} | sh', 'u2')
+    b.check(p.returncode == 0 and 'was not checked' in p.out and open(path, 'rb').read() == real, 'busybox alone can do it too, and says that it did not check the signature')
+    for what, says, wrong in [('a wrong signature', 'did not sign', {'key': b'\x02' * 32}), ('a wrong hash', 'damaged', {'sha256': 'a' * 64})]:
+        offer(**wrong)
+        p, path = run('curl -fsSL {} | dash', 'u3')
+        b.check(p.returncode == 1 and says in p.out and not os.path.exists(path), f'{what} installs nothing')
+    offer(), server.files.pop(next(f for f in server.files if '0.0.1' in f))
+    b.check('cannot download' in run('curl -fsSL {} | dash', 'u3')[0].out, 'neither does a download that is not there')
+    offer(), os.makedirs(b.home + '/u4/.local/bin'), sh('mount', '-t', 'tmpfs', '-o', 'noexec,mode=777', 'none', b.home + '/u4/.local/bin')
+    p, path = run('curl -fsSL {} | dash', 'u4')
+    b.check(p.returncode == 0 and os.path.exists(b.home + '/u4/bin/respaldo') and not os.path.exists(path), 'where no program may run, it takes another folder')
+
+    state = b.home + '/m1/state'
+    sh('mount', '-t', 'tmpfs', '-o', f'noexec,uid={USER},mode=700', 'none', state), os.chown(b.bin, USER, USER)
+    r = b.run('now', 'site')
+    b.check('no program can run in ' + state in r.err and os.path.exists(b.bin + '/respaldo-restic'), 'restic goes beside the program if the state folder does not let it run')
+
+    for tool in ('systemctl', 'loginctl'):
+        program(f'{b.bin}/{tool}', f'#!/bin/sh\necho {tool} "$@" >>"$HOME/calls"\n')
+    b.run('add', 'timer', '--path', b.home + '/data', '--at', '03:00', env={'PATH': b.bin})
+    units = b.home + '/.config/systemd/user'
+    b.check('enable --now respaldo.timer' in open(b.home + '/calls').read() and f'ExecStart="{b.program}"' in open(units + '/respaldo.service').read(), 'without a crontab a timer of systemd starts it')
+    program(b.bin + '/crontab', FAKE_CRONTAB)
+    write(b.home + '/crontab', '0 1 * * * other\n'), os.chown(b.home + '/crontab', USER, USER)
+    b.run('add', 'more', '--path', b.home + '/data', '--at', '03:00')
+    b.check('tick' in open(b.home + '/crontab').read(), 'cron starts it')
+    b.check('--yes' in b.run('uninstall', code=1, stdin=subprocess.DEVNULL).err and os.path.exists(b.program), 'nothing is removed without a yes')
+    b.run('uninstall', '--yes')
+    b.check(open(b.home + '/crontab').read() == '0 1 * * * other\n' and os.listdir(units) == [] and not os.path.exists(b.program) and not os.path.exists(b.bin + '/respaldo-restic'), 'uninstall takes away the program and what starts it')
+    b.check(os.path.exists(b.home + '/m1/passwords/site') and os.listdir(state) != [], 'and nothing else')
+    shutil.copy(BIN + '/respaldo', b.bin), write(b.home + '/m1/mine.txt', 'x')
+    r = b.run('uninstall', '--everything', '--yes')
+    b.check('PASSWORDS' in r.err and os.listdir(b.home + '/m1') in (['mine.txt', 'state'], ['state', 'mine.txt']) and os.listdir(state) == [], 'with --everything also the configuration, but no file of somebody else')
+    b.check(len(b.owner('GET', 'me.site')) == 1, 'the backups stay')
+
+    # A configuration right in the home folder, beside folders of the person with the same names.
+    shutil.copy(BIN + '/respaldo', b.bin), program(b.bin + '/crontab', '#!/bin/sh\necho "You are not allowed to use this program" >&2\nexit 1\n')
+    b.new_machine('u5', f'[apps.site]\npaths = ["{b.home}/data"]\n'), b.link('u5'), b.allow('u5'), b.run('init', 'site', machine='u5')
+    home = b.home + '/u5'
+    for name in ('apps/shop/orders', 'apps/mine.txt', 'databases/mine.sql', 'passwords/mine', 'state/cache/mine', 'state/tmp/mine', 'mine.txt'):
+        os.makedirs(os.path.dirname(f'{home}/{name}'), exist_ok=True), write(f'{home}/{name}', 'years of work')
+    program(b.bin + '/mysqldump', FAKE_MYSQLDUMP), sh('chown', '-R', f'{USER}:{USER}', home)
+    b.run('add', 'own', '--path', b.home + '/data', '--no-cron', machine='u5')
+    r = b.run('uninstall', '--everything', '--yes', machine='u5')
+    left = sorted(os.path.relpath(os.path.join(d, f), home) for d, _, files in os.walk(home) for f in files)
+    b.check(left == ['apps/mine.txt', 'apps/shop/orders', 'databases/mine.sql', 'mine.txt', 'passwords/mine', 'state/cache/mine', 'state/tmp/mine'], f'only files that Respaldo made are removed, whatever is beside them: {left}')
+    b.check('PASSWORDS' in r.err and 'not allowed' in r.err and home + ' stays' in r.err and not os.path.exists(b.program), 'and a crontab that is forbidden does not stop it')
+
+
+def menu(b):
+    """The menu in a terminal of 80x24, with the keys that a person would press."""
+    data, keys = b.home + '/data', {'down': '\x1b[B', 'escape': '\x1b'}
+    for name in ('.env', 'uploads/photo.jpg', 'uploads/other.jpg'):
+        os.makedirs(os.path.dirname(f'{data}/{name}'), exist_ok=True), write(f'{data}/{name}', 'x')
+    b.setup(apps=(('m1', 'site'),))
+    config = b.home + '/m1/config.toml'
+    write(config, open(config).read() + f'[apps.blog]\npaths = ["{data}"]\n'), b.run('init', 'blog')
+    b.check('Usage' in b.run(code=2, stdin=subprocess.DEVNULL).err, 'without a terminal it is the help')
+
+    t = Terminal(b)
+    seen = t.expect('back up now')
+    b.check('RESPALDO   m1' in seen and '> blog' in seen and '  site' in seen and 'no backups yet' in seen and 'q quit' in seen, 'the menu shows the apps and what can be done')
+    b.check(max(len(line) for line in seen.splitlines()) <= 80 and len(seen.splitlines()) <= 24, 'on 80x24')
+    t.type(keys['down']), t.expect('> site'), t.type('b'), t.expect('Backup 1'), t.expect('Press Enter'), t.type('\r')
+    b.check('today, ' in t.expect('+ done') and len(b.backups()) == 1, 'b makes a backup')
+    t.type('\r'), t.expect('keep'), t.type('k'), t.expect('Press Enter'), t.type('\r'), t.expect('(keep)')
+    b.check(b.backups()[0]['keep'], 'a backup in the history can be kept')
+    t.type(keys['escape']), t.expect('add an app'), t.type('r'), t.expect('Which backup'), t.type('\r')
+    t.expect('uploads/'), t.type(keys['down']), t.expect('>           [ ] uploads'), t.type('\r')
+    t.expect('photo.jpg'), t.type(keys['down']), t.expect('>      1 B  [ ] photo'), t.type(' '), t.expect('1 picked'), t.type('c')
+    t.expect('Where to?'), t.type('\r'), t.expect('new or empty folder'), t.type('\r')
+    b.check('uploads/photo.jpg' in t.expect('Is this right?'), 'restore asks for the backup, the files and the folder, and shows a summary')
+    t.type('y'), t.expect('Restored backup 1'), t.expect('Press Enter')
+    got = [os.path.join(d, f) for d, _, files in os.walk(b.home + '/respaldo-site-1') for f in files]
+    b.check(got == [f'{b.home}/respaldo-site-1{data}/uploads/photo.jpg'], 'only the picked file comes back')
+    t.type('\r'), t.expect('back up now'), t.type('s'), t.expect('Settings')
+    [t.type(keys['down']) for _ in range(3)], t.expect('> When'), t.type('\r'), t.expect('Times such as'), t.type('03:00\r'), t.expect('is backed up at 03:00'), t.expect('Press Enter'), t.type('\r'), t.expect('back up now')
+    b.check(True, 'the schedule can be changed'), t.type('\x03')
+    b.check(t.process.wait(10) == 0 and t.is_restored(), 'Ctrl+C ends it, and the terminal is as before')
+    b.check('\x1b[38;5;202' in t.raw, 'it has colours')
+
+    t = Terminal(b)
+    t.expect('upload once'), t.type('u'), t.expect('to save once'), t.type(data + '/uploads\r'), t.expect('respaldo restore archives 1'), t.expect('Press Enter'), t.type('\r'), t.expect('back up now'), t.type('q')
+    b.check([(x['label'], x['keep']) for x in b.owner('GET', 'me.archives')] == [('uploads', True)], 'u saves a folder once')
+    b.check(t.process.wait(10) == 0, 'and goes back to the menu')
+
+    t = Terminal(b, env={'NO_COLOR': '1'})
+    t.expect('back up now'), t.process.terminate()
+    b.check(t.process.wait(10) == 0 and t.is_restored() and '38;5' not in t.raw, 'NO_COLOR has none, and a request to end restores the terminal too')
+    t = Terminal(b, 'restore', 'site', '1')
+    t.expect('Nothing is picked'), t.type('q')
+    b.check(t.process.wait(10) == 1 and t.is_restored() and 'nothing was done' in t.raw, 'restore without a folder asks in the same way')
+    t = Terminal(b, size=(6, 20))
+    t.expect('RESPALDO'), time.sleep(1), t.type('q')
+    b.check(t.process.wait(10) == 0 and t.is_restored(), 'a tiny terminal is no reason to stop')
+    b.new_machine('m2')
+    t = Terminal(b, machine='m2')
+    t.expect('not linked'), t.type('l'), t.expect('Address of the server'), t.type('\x7f' * 8 + f'http://127.0.0.1:{b.port}\r')
+    b.check('sign in, and type this code' in t.expect('Waiting...'), 'a machine that is not linked can do it from the menu'), t.type('\x03'), t.expect('Press Enter'), t.type('\r'), t.expect('not linked'), t.type('q')
+    b.check(t.process.wait(10) == 0, 'Ctrl+C in a command only ends that command')
+
+
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, linking, panel, copied_key, retention, space, databases, schedule, full_disk, full_server, slow_connection, restore, rules, files, uploads, upload_once, damaged, offsite, apps, many_apps, in_place, no_surprises, links, search, update, install, menu)}
 
 
 def main():

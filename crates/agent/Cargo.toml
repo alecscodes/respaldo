@@ -8,6 +8,10 @@ license-file.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Puts the restic program of the file in RESPALDO_RESTIC into this one, as in every release.
+embedded-restic = []
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
@@ -16,6 +20,8 @@ ed25519-dalek.workspace = true
 hex.workspace = true
 libc.workspace = true
 rand_core.workspace = true
+percent-encoding = "2"
+ratatui.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 respaldo-protocol.workspace = true
 rusqlite.workspace = true

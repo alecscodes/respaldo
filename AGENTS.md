@@ -26,7 +26,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 The end-to-end scenarios need root for the test bench only, a static build and restic:
 
 ```bash
-scripts/get-restic.sh && cargo build --release --target x86_64-unknown-linux-musl && sudo tests/e2e/run.py
+tests/e2e/build.sh && sudo tests/e2e/run.py
 ```
 
 `sudo tests/e2e/run.py attack` runs one scenario. A change to the protocol, the vault or the agent needs a scenario that fails without it.

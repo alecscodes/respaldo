@@ -31,8 +31,7 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update -q && sudo apt-get install -yq musl-tools
       - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
-      - run: cargo build --release --locked --target "$TARGET"
-      - run: scripts/get-restic.sh
+      - run: tests/e2e/build.sh
       - run: tar -cf programs.tar "target/$TARGET/release/respaldo" "target/$TARGET/release/respaldo-vault" .bin/restic
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -46,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [attack, killed, stopped, server-dies, confirmed, signed, linking, panel, copied-key, retention, space, full-disk, full-server, slow-connection, restore, databases, schedule, rules, files, uploads, damaged, offsite]
+        scenario: [attack, killed, stopped, server-dies, confirmed, signed, linking, panel, copied-key, retention, space, full-disk, full-server, slow-connection, restore, databases, schedule, rules, files, uploads, upload-once, damaged, offsite, apps, many-apps, in-place, no-surprises, links, search, update, install, menu]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,5 +54,5 @@ jobs:
         with:
           name: programs
       - run: tar -xf programs.tar
-      - run: sudo apt-get update -q && sudo apt-get install -yq python3-cryptography
+      - run: sudo apt-get update -q && sudo apt-get install -yq python3-cryptography busybox-static
       - run: sudo /usr/bin/python3 tests/e2e/run.py ${{ matrix.scenario }}

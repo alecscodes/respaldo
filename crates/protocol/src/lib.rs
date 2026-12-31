@@ -122,6 +122,9 @@ pub struct Begin {
 
 /// What a machine sends when a backup is complete: every part of it at once, so that it counts as a whole or not at
 /// all. Fields that a later version adds are ignored, because one such backup must not hide all the others.
+/// The label of a backup of how things were before a restore overwrote them.
+pub const BEFORE_RESTORE: &str = "before a restore";
+
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Finish {
     /// Given by the vault at the beginning, so that the machine signs it too.
@@ -140,6 +143,10 @@ impl Finish {
         let parts =
             !finish.parts.is_empty() && finish.parts.iter().all(|(name, id)| valid_name(name) && valid_hash(id));
         (parts && finish.label.as_deref().is_none_or(valid_label)).then_some(finish)
+    }
+
+    pub fn is_before_restore(&self) -> bool {
+        self.label.as_deref() == Some(BEFORE_RESTORE)
     }
 }
 
@@ -328,12 +335,17 @@ pub fn size(bytes: u64) -> String {
 /// Like `println!`, which panics when the disk is full or the terminal is gone. A backup that is done must
 /// not be reported as failed because of that.
 pub fn say(text: impl Display) {
-    let _ = writeln!(std::io::stdout(), "{text}");
+    let _ = writeln!(std::io::stdout(), "{}", harmless(text));
 }
 
 /// The same for problems.
 pub fn warn(text: impl Display) {
-    let _ = writeln!(std::io::stderr(), "{text}");
+    let _ = writeln!(std::io::stderr(), "{}", harmless(text));
+}
+
+/// Without anything that could control the terminal, because names of files and other people's text are in it.
+pub fn harmless(text: impl Display) -> String {
+    text.to_string().replace(|c: char| c.is_control() && c != '\n', " ")
 }
 
 fn array<const N: usize>(text: &str) -> Option<[u8; N]> {
@@ -447,6 +459,11 @@ mod tests {
         for bad in ["", ".", "..", "a/b", "A", "-x", "a b", "ă", &"a".repeat(65)] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn text_of_others_cannot_control_a_terminal() {
+        assert_eq!(harmless("a\x1b]0;x\x07\r\u{9b}2J\nb ă"), "a ]0;x   2J\nb ă");
     }
 
     #[test]
