@@ -8,7 +8,6 @@ import hashlib, http.client, json, os, random, shutil, signal, stat, subprocess,
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.environ.get('RESPALDO_BIN', ROOT + '/target/x86_64-unknown-linux-musl/release')
-RESTIC = ROOT + '/.bin/restic'
 BASE = os.environ.get('RESPALDO_WORK', '/tmp/respaldo-e2e')
 MB = 1 << 20
 USER = 1500
@@ -25,6 +24,11 @@ class Bench:
         self.cleanup()
         os.makedirs(self.home), os.makedirs(self.srv)
         os.chmod(BASE, 0o755)
+        # The test user may not be allowed into the folder of the project.
+        self.bin = self.dir + '/bin'
+        os.makedirs(self.bin)
+        for program in (BIN + '/respaldo', BIN + '/respaldo-vault', ROOT + '/.bin/restic'):
+            shutil.copy(program, self.bin)
         if disk_mb:
             image = self.dir + '/disk.img'
             sh('truncate', '-s', f'{disk_mb}M', image), sh('mkfs.ext4', '-q', '-m0', image), sh('mount', '-o', 'loop', image, self.home)
@@ -54,7 +58,7 @@ class Bench:
         return subprocess.Popen(args, preexec_fn=become, cwd=self.home, env=env, text=True, **options)
 
     def agent(self, *args, machine='m1', **options):
-        return self.spawn([BIN + '/respaldo', '--config', f'{self.home}/{machine}/config.toml', *args], **options)
+        return self.spawn([self.bin + '/respaldo', '--config', f'{self.home}/{machine}/config.toml', *args], **options)
 
     def run(self, *args, code=0, **options):
         p = self.agent(*args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
@@ -70,7 +74,7 @@ class Bench:
             os.makedirs(folder), os.chmod(folder, 0o700)
             mine = [app for m, app in apps if m == machine]
             with open(folder + '/config.toml', 'w') as f:
-                f.write(f'server = "http://127.0.0.1:{self.port}"\nmachine = "{machine}"\nrestic = "{RESTIC}"\nstate_dir = "state"\n')
+                f.write(f'server = "http://127.0.0.1:{self.port}"\nmachine = "{machine}"\nstate_dir = "state"\n')
                 for app in mine:
                     f.write(f'[apps.{app}]\npaths = ["{self.home}/data"]\npassword_file = "password"\nexclude = {json.dumps(list(exclude))}\n')
             with open(folder + '/password', 'w') as f:
@@ -91,7 +95,7 @@ class Bench:
 
     def start_vault(self):
         self.vault = subprocess.Popen(
-            [BIN + '/respaldo-vault', '--data', self.srv, '--config', self.dir + '/vault.json', '--listen', f'127.0.0.1:{self.port}', '--restic', RESTIC, '--accept-terms'],
+            [self.bin + '/respaldo-vault', '--data', self.srv, '--config', self.dir + '/vault.json', '--listen', f'127.0.0.1:{self.port}', '--restic', self.bin + '/restic', '--accept-terms'],
             stdout=subprocess.PIPE, stderr=open(self.dir + '/vault.log', 'a'), text=True)
         assert self.vault.stdout.readline().startswith('listening'), open(self.dir + '/vault.log').read()
 
@@ -100,7 +104,7 @@ class Bench:
 
     def restic(self, *args):
         env = {'RESTIC_PASSWORD': 'test', 'PATH': '/usr/bin:/bin', 'HOME': self.dir}
-        return subprocess.run([RESTIC, '-r', self.srv + '/apps/site', '--no-cache', *args], env=env, capture_output=True, text=True)
+        return subprocess.run([self.bin + '/restic', '-r', self.srv + '/apps/site', '--no-cache', *args], env=env, capture_output=True, text=True)
 
     def verify(self):
         r = self.restic('check', '--read-data')
@@ -340,9 +344,9 @@ def restore(b):
 
 def rules(b):
     """Two backups at once, unreadable files, and a server that disappears."""
-    fresh = b.spawn([BIN + '/respaldo', '--config', b.home + '/new/config.toml', 'keygen'], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    fresh = b.spawn([b.bin + '/respaldo', '--config', b.home + '/new/config.toml', 'keygen'], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
     b.check('respaldo terms --accept' in fresh.communicate()[1] and fresh.returncode == 1, 'the agent does nothing until the terms are accepted')
-    server = subprocess.run([BIN + '/respaldo-vault', '--data', b.dir + '/x', '--config', '/dev/null'], capture_output=True, text=True)
+    server = subprocess.run([b.bin + '/respaldo-vault', '--data', b.dir + '/x', '--config', '/dev/null'], capture_output=True, text=True)
     b.check('--accept-terms' in server.stderr and server.returncode == 1 and not os.path.exists(b.dir + '/x'), 'the vault does not start until the terms are accepted')
     [blob(f'{b.home}/data/{i}.bin', 60, i) for i in range(5)]
     b.setup(apps=(('m1', 'site'), ('m2', 'site')))
