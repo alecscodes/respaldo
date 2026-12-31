@@ -1,6 +1,7 @@
 //! Which backups the policy no longer needs. It only looks at when the others were made, never at the
 //! current time, so a wrong clock cannot make good backups look old.
 
+use crate::archives;
 use respaldo_protocol::{Backup, Finish, Trashed, TrashedBy};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -35,7 +36,9 @@ impl Default for Policy {
 /// machine has its own history, because the backup of one machine does not replace that of another.
 pub fn surplus(backups: &[Backup], policy: Policy) -> Vec<u64> {
     let mut machines: BTreeMap<&str, Vec<&Backup>> = BTreeMap::new();
-    for backup in backups.iter().filter(|b| !matches!(b.trashed, Some(Trashed { by: TrashedBy::Owner, .. }))) {
+    let mine = |b: &&Backup| !matches!(b.trashed, Some(Trashed { by: TrashedBy::Owner, .. }));
+    // What somebody uploads is not replaced by the next upload.
+    for backup in backups.iter().filter(mine).filter(|b| !archives::is_uploader(&b.machine)) {
         machines.entry(&backup.machine).or_default().push(backup);
     }
     machines.into_values().flat_map(|live| surplus_of(&live, policy)).collect()
@@ -84,6 +87,18 @@ mod tests {
         let body = format!(r#"{{"number":1,"parts":{{"files":"{}"}},"warnings":{warnings}}}"#, "ab".repeat(32));
         let proof = Proof { time_ms, nonce: String::new(), signature: String::new(), body };
         Backup { number, time_ms, machine: "m1".into(), keep: false, trashed: None, proof }
+    }
+
+    #[test]
+    fn uploads_stay_beside_the_backups_of_a_machine() {
+        let mut all: Vec<Backup> = (0..7).map(|n| backup(n, START_MS + n * HOUR_MS, false)).collect();
+        for upload in [0, 1, 4, 5] {
+            all[upload].machine = "me.upload".into();
+        }
+        let policy = Policy { daily: 0, weekly: 0, monthly: 0 };
+        assert!(surplus(&all, policy).is_empty(), "the last 3 good backups");
+        all.push(backup(7, START_MS + 7 * HOUR_MS, false));
+        assert_eq!(surplus(&all, policy), [2]);
     }
 
     fn kept(backups: &[Backup], policy: Policy) -> Vec<u64> {

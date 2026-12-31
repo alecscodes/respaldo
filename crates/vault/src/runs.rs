@@ -15,7 +15,9 @@ use respaldo_protocol::{Backup, Begin, Finish, PROOF_WINDOW_MS, Proof, now_ms, s
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -95,7 +97,27 @@ impl Drop for Reading {
     }
 }
 
+/// While this exists, the vault itself adds to an app and no machine can.
+pub struct Claim(Arc<Vault>, String, Option<Run>);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.0.runs.undo(&self.1, self.2.take());
+    }
+}
+
 impl Vault {
+    /// Nothing when a machine or the vault is working on the app now.
+    pub fn claim(self: &Arc<Self>, app: &str, name: &str) -> Option<Claim> {
+        let mut open = self.runs.open.lock().expect("runs");
+        if open.get(app).is_some_and(|run| run.keeps_out(name)) {
+            return None;
+        }
+        let run = Run { machine: name.into(), last_seen: Instant::now(), phase: Phase::Preparing };
+        let before = open.insert(app.into(), run);
+        Some(Claim(self.clone(), app.into(), before))
+    }
+
     /// Before the vault itself reads an app.
     pub fn read(self: &Arc<Self>, app: &str) -> Res<Reading> {
         let open = self.runs.open.lock().expect("runs");
@@ -357,15 +379,23 @@ async fn tidy(vault: &Vault, app: &str) -> anyhow::Result<()> {
     restic(vault, app, &["repair", "index"]).await.map(drop)
 }
 
-/// Returns what restic prints.
 /// Restic on the repository of an app.
 pub fn command(vault: &Vault, app: &str) -> anyhow::Result<std::process::Command> {
     let mut command = std::process::Command::new(&vault.restic);
     command.arg("--repo").arg(vault.repo(app)).arg("--password-file").arg(vault.password_file(app)?).arg("--no-cache");
-    command.stdin(vault.lock.try_clone()?); // empty, and passes the lock on
+    command.stdin(Stdio::null());
+    let lock = vault.lock.as_raw_fd();
+    // SAFETY: `fcntl` may be called between fork and exec, and the file is open as long as the vault runs.
+    unsafe {
+        command.pre_exec(move || match libc::fcntl(lock, libc::F_SETFD, 0) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()), // now restic holds the lock too
+        });
+    }
     Ok(command)
 }
 
+/// Returns what restic prints.
 pub async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     let output = Command::from(command(vault, app)?)
         .args(args)

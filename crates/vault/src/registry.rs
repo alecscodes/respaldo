@@ -46,8 +46,20 @@ pub struct Book {
     pub removed: bool,
     /// Until this has passed, the trash is not emptied early, whatever the space. See [`Self::hold`].
     hold_ms: u64,
+    /// Uploads from a browser that are not complete yet.
+    pub uploads: BTreeMap<String, Upload>,
     /// How long ago the owner removed the app.
     pub removed_ms: u64,
+}
+
+/// What an upload already has in the repository.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upload {
+    /// The snapshot of each finished step.
+    pub done: Vec<String>,
+    /// How long ago the last one was finished. After 7 days the upload is given up.
+    pub idle_ms: u64,
 }
 
 /// The policy and the limit may be empty, for those of the server.
@@ -74,6 +86,7 @@ impl Default for Book {
             asked: BTreeSet::new(),
             removed: false,
             hold_ms: 0,
+            uploads: BTreeMap::new(),
             removed_ms: 0,
         }
     }
@@ -141,6 +154,7 @@ impl Book {
         if over {
             // With backups in it and without their data the vault would not start.
             self.backups.clear();
+            self.uploads.clear();
         }
         over
     }
@@ -191,13 +205,21 @@ impl Book {
         for backup in self.backups.extract_if(.., |b| gone.contains(&b.number)) {
             self.loose.extend(parts_of(&backup).into_values().map(|id| (id, TRASH_MS)));
         }
+        self.uploads.values_mut().for_each(|upload| upload.idle_ms += passed);
+        self.uploads.retain(|_, upload| upload.idle_ms < TRASH_MS);
         self.loose.values_mut().for_each(|age| *age = age.saturating_add(passed));
         for id in snapshots {
             self.loose.entry(id).or_insert(0);
         }
-        let used: HashSet<String> = self.backups.iter().flat_map(|backup| parts_of(backup).into_values()).collect();
+        let used = self.used();
         self.loose.retain(|id, _| !used.contains(id));
         (added, gone)
+    }
+
+    /// The snapshots that belong to something.
+    pub fn used(&self) -> HashSet<String> {
+        let uploads = self.uploads.values().flat_map(|upload| upload.done.iter().cloned());
+        self.backups.iter().flat_map(|backup| parts_of(backup).into_values()).chain(uploads).collect()
     }
 
     /// The snapshots that can be deleted.
@@ -280,7 +302,8 @@ impl Registry {
             let readable = |b: &Backup| Finish::parse(&b.proof.body).is_some();
             ensure!(book.backups.iter().all(readable), "{} is damaged", path.display());
             // Going on with an empty folder, such as a disk that is not mounted, would start all over in it.
-            ensure!(set_up || book.backups.is_empty(), "{} is missing, but it had backups", repo.display());
+            let empty = book.used().is_empty();
+            ensure!(set_up || empty, "{} is missing, but it had backups", repo.display());
             books.insert(app.clone(), book);
         }
         Ok(Self(Mutex::new(books)))
@@ -380,6 +403,22 @@ mod tests {
             assert_eq!(book.expired(), Vec::<String>::new());
             book.clean(policy, HOUR, on_disk(), false);
         }
+        assert_eq!(book.expired(), [id(50)]);
+    }
+
+    #[test]
+    fn an_upload_that_nobody_goes_on_with_is_given_up_after_7_days() {
+        let (mut book, policy) = (book(1), Policy::default());
+        let on_disk = || vec![id(1), id(50)];
+        book.uploads.insert("idle".into(), Upload { done: vec![id(50)], idle_ms: 0 });
+        for _ in 0..7 * 24 - 1 {
+            book.clean(policy, HOUR, on_disk(), false);
+        }
+        assert!(book.uploads.contains_key("idle") && book.loose.is_empty(), "its snapshot belongs to something");
+        book.clean(policy, HOUR, on_disk(), false);
+        assert!(book.uploads.is_empty());
+        assert_eq!(book.expired(), Vec::<String>::new());
+        book.clean(policy, 7 * 24 * HOUR, on_disk(), false);
         assert_eq!(book.expired(), [id(50)]);
     }
 

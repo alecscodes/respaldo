@@ -360,6 +360,16 @@ pub fn valid_id(id: &str) -> bool {
     id.split_once('.').map_or_else(|| valid_name(id), |(account, name)| valid_name(account) && valid_name(name))
 }
 
+/// The name of the part of a backup that holds its files. The other parts are databases.
+pub const FILES: &str = "files";
+
+/// The files of an upload can be in several parts, which are then called `files`, `files-2` and so on.
+pub fn is_files(part: &str) -> bool {
+    part.strip_prefix(FILES).is_some_and(|rest| {
+        rest.is_empty() || rest.strip_prefix('-').is_some_and(|number| number.parse::<u32>().is_ok())
+    })
+}
+
 /// The account that a machine or an app belongs to, if any.
 pub fn account(id: &str) -> Option<&str> {
     id.split_once('.').map(|(account, _)| account)
@@ -425,6 +435,14 @@ mod tests {
         for bad in ["", ".", "..", "a/b", "A", "-x", "a b", "ă", &"a".repeat(65)] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_files_of_an_upload_can_be_in_several_parts() {
+        assert_eq!(
+            ["files", "files-2", "files-x", "files2", "database"].map(is_files),
+            [true, true, false, false, false]
+        );
     }
 
     #[test]

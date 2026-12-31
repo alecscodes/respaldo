@@ -422,8 +422,8 @@ fn zip_name(name: &Path) -> String {
     text
 }
 
-/// A ZIP has no time zones, so this is UTC. It begins in 1980.
-fn zip_time(seconds: u64) -> zip::DateTime {
+/// A ZIP has no time zones, so this is UTC. It begins in 1980, and only counts every second second.
+pub fn zip_time(seconds: u64) -> zip::DateTime {
     // SAFETY: `tm` is plain numbers, and both pointers are valid for the whole call.
     let time = unsafe {
         let mut time: libc::tm = std::mem::zeroed();

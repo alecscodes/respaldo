@@ -1,6 +1,7 @@
 //! The vault receives, stores and serves backups. Machines have no way to delete or replace data.
 
 mod admin;
+mod archives;
 mod auth;
 mod catalogue;
 mod download;
@@ -17,7 +18,7 @@ mod tickets;
 use anyhow::{Context, bail, ensure};
 use auth::Caller;
 use axum::{
-    Router,
+    Json, Router,
     body::Body,
     extract::{Request, State},
     http::{Method, StatusCode, header, request::Parts},
@@ -87,6 +88,7 @@ struct Vault {
     runs: runs::Runs,
     registry: registry::Registry,
     downloads: download::Downloads,
+    uploading: archives::Uploading,
     /// Held while the vault cleans up.
     cleaning: tokio::sync::Mutex<()>,
     /// What was last said about the space of each app.
@@ -162,7 +164,10 @@ async fn handle(State(vault): State<Arc<Vault>>, request: Request) -> Response {
     let answer = tokio::spawn(async move {
         route(&vault, &parts, body).await.unwrap_or_else(|(code, why)| {
             if code == StatusCode::FORBIDDEN {
-                warn(format!("refused {} {}: {why}", parts.method, parts.uri));
+                // Without the ticket of a browser.
+                let shown = if parts.uri.path().starts_with("/-/") { 3 } else { usize::MAX };
+                let path = parts.uri.path().split('/').take(shown).collect::<Vec<_>>().join("/");
+                warn(format!("refused {} {path}: {why}", parts.method));
             }
             (code, why).into_response()
         })
@@ -181,7 +186,7 @@ async fn route(vault: &Arc<Vault>, request: &Parts, body: Body) -> Res<Response>
     }
     let caller = auth::check(vault, request)?;
     if (&request.method, rest) == (&Method::POST, &[]) && vault.settings.now().may_create(&caller.machine, app) {
-        add(vault, app, &caller).await?;
+        add(vault, app, Some(&caller.machine)).await?;
     }
     if vault.settings.now().may_create(&caller.machine, app) {
         return Err((StatusCode::NOT_FOUND, "this app is not on the server yet. Add it with `respaldo init`"));
@@ -290,6 +295,12 @@ async fn route_machine(vault: &Arc<Vault>, request: &Parts, rest: &[&str], body:
         }
         // For a browser. The name at the end is only for the person who sees the address.
         (&Method::GET, ["files", ticket, _name]) => download::serve(vault, ticket, &request.headers).await,
+        // For a browser too. It shows a ticket of the panel, and the hash of the piece that it sends.
+        (&Method::GET, ["uploads", ticket]) => Ok(Json(archives::show(vault, ticket).await?).into_response()),
+        (&Method::PUT, ["uploads", ticket, piece]) => {
+            archives::receive(vault, ticket, piece.parse().map_err(|_| BAD_PATH)?, &request.headers, body).await?;
+            Ok(StatusCode::OK.into_response())
+        }
         (&Method::POST, ["report"]) => {
             let caller = auth::check(vault, request)?;
             let text = runs::read_text(body, &caller).await?;
@@ -316,9 +327,9 @@ fn report_path(data: &Path, machine: &str) -> PathBuf {
     data.join("state").join(format!("{machine}.report"))
 }
 
-/// A machine adds an app to its own account. The vault makes the password, so that the owner can open the
-/// files in the panel, and still has them if the machine is lost.
-async fn add(vault: &Vault, app: &str, caller: &Caller) -> Res<()> {
+/// Adds an app, for a machine of the same account or for the owner. The vault makes the password, so that the
+/// owner can open the files in the panel, and still has them if the machine is lost.
+async fn add(vault: &Vault, app: &str, machine: Option<&str>) -> Res<()> {
     /// More are a mistake, or a machine that wants to fill the disk with empty apps.
     const MOST_APPS: usize = 200;
     // Nobody knows the password of a folder that is not in the settings.
@@ -335,11 +346,13 @@ async fn add(vault: &Vault, app: &str, caller: &Caller) -> Res<()> {
     let password_file = vault.settings.new_password(app).map_err(io)?;
     let add = |config: &mut Config| {
         has_room(config)?;
-        if !config.may_create(&caller.machine, app) {
+        if machine.is_some_and(|machine| !config.may_create(machine, app)) {
             return Err(deny("not an app of this machine"));
         }
         config.apps.insert(app.into(), App { password_file });
-        config.machines.get_mut(&caller.machine).ok_or(settings::NO_MACHINE)?.apps.push(app.into());
+        if let Some(machine) = machine {
+            config.machines.get_mut(machine).ok_or(settings::NO_MACHINE)?.apps.push(app.into());
+        }
         Ok(())
     };
     // The book first, because everybody expects one for each app in the settings.
@@ -353,11 +366,7 @@ async fn create(vault: &Vault, app: &str, caller: &Caller) -> Res<Response> {
         return Err((StatusCode::CONFLICT, "this app is already set up"));
     }
     vault.runs.open_new(app, caller)?;
-    // Without a config there are no backups, only the key of an `init` that was cut short.
-    match fs::remove_dir_all(repo.join("keys")).await {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
-        _ => {}
-    }
+    remove_keys(vault, app).await.map_err(io)?;
     vault.registry.create(&vault.data, app).await?;
     for kind in KINDS {
         fs::create_dir_all(repo.join(kind)).await.map_err(io)?;
@@ -368,6 +377,14 @@ async fn create(vault: &Vault, app: &str, caller: &Caller) -> Res<Response> {
     // From here on its data counts for the limit of the account.
     space::measure(vault, app).await.map_err(io)?;
     Ok(vault.done(caller))
+}
+
+/// Without a config there are no backups, only the key of an `init` that was cut short.
+async fn remove_keys(vault: &Vault, app: &str) -> std::io::Result<()> {
+    match fs::remove_dir_all(vault.repo(app).join("keys")).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn lock_path(data: &Path) -> PathBuf {
@@ -415,6 +432,7 @@ async fn main() -> anyhow::Result<()> {
         started: now_ms(),
         nonces: Default::default(),
         downloads: Default::default(),
+        uploading: Default::default(),
         cleaning: Default::default(),
         notices: Default::default(),
         spaces: Default::default(),
@@ -423,6 +441,7 @@ async fn main() -> anyhow::Result<()> {
     let vault = Arc::new(vault);
     admin::listen(&vault, args.panel.as_deref())?;
     tokio::spawn(maintenance::every_hour(vault.clone()));
+    tokio::spawn(archives::work(vault.clone()));
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     println!("listening on {}", listener.local_addr()?);
     axum::serve(listener, Router::new().fallback(handle).with_state(vault)).await?;

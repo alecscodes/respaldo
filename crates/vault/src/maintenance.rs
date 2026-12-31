@@ -3,7 +3,7 @@
 //! the owner when that is not enough.
 
 use crate::{
-    Vault, catalogue,
+    Vault, archives, catalogue,
     registry::{Book, sure},
     runs::{self, AFTER_START, restic},
     settings::Config,
@@ -30,6 +30,9 @@ pub async fn every_hour(vault: Arc<Vault>) {
             } else {
                 tend(&vault, app, passed).await;
             }
+        }
+        if let Err(e) = archives::tidy(&vault).await {
+            warn(format!("cannot remove what is left of old uploads: {e}"));
         }
         tokio::time::sleep(HOUR).await;
     }
@@ -173,15 +176,8 @@ async fn restic_alone(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result
 /// no backup go, and the index is made again from the data.
 async fn prune_after_junk(vault: &Vault, app: &str) -> anyhow::Result<()> {
     let folder = vault.repo(app).join("snapshots");
-    let confirmed: Vec<String> = vault
-        .registry
-        .held(app)
-        .await
-        .map_err(|(_, why)| anyhow!(why))?
-        .into_iter()
-        .flat_map(|b| b.parts.into_values())
-        .collect();
-    for id in store::names(&folder).await?.iter().filter(|id| !confirmed.contains(id)) {
+    let used = vault.registry.read(app, Book::used).await.map_err(|(_, why)| anyhow!(why))?;
+    for id in store::names(&folder).await?.iter().filter(|id| !used.contains(*id)) {
         store::remove(&folder.join(id)).await?;
     }
     restic_alone(vault, app, &["repair", "index", "--read-all-packs"]).await?;

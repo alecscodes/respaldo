@@ -2,7 +2,9 @@
 //! set themselves up, the owner makes a token first, which works once.
 
 use crate::{
-    Fail, Res, Vault, io,
+    Fail, Res, Vault,
+    archives::UPLOADER,
+    io,
     registry::sure,
     settings::{Machine, NO_APP, random},
 };
@@ -166,6 +168,9 @@ pub async fn access(vault: &Vault, app: &str) -> Res<Access> {
 /// A machine that comes back under its old name gets a new key, and the old one stops working.
 async fn let_in(vault: &Vault, key: &str, Welcome { machine: id, apps }: Welcome) -> Res<Linked> {
     let same_account = |app: &String| account(app) == account(&id);
+    if id.split_once('.').is_some_and(|(_, name)| name == UPLOADER) {
+        return Err((StatusCode::BAD_REQUEST, "this name is for the uploads of the owner"));
+    }
     if !valid_id(&id) || !apps.iter().all(same_account) {
         return Err((StatusCode::BAD_REQUEST, "a machine and its apps belong to one account"));
     }
