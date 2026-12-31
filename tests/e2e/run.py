@@ -4,7 +4,7 @@
 Root is only needed to prepare the test: a small disk, a memory limit and a separate user. Respaldo
 itself always runs as that user. Every scenario ends with an official `restic check --read-data`.
 """
-import hashlib, http.client, json, os, random, re, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
+import fcntl, hashlib, http.client, json, os, random, re, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.environ.get('RESPALDO_BIN', ROOT + '/target/x86_64-unknown-linux-musl/release')
@@ -68,7 +68,7 @@ class Bench:
             raise SystemExit(f'[{self.name}] FAIL {args}: exit code {p.returncode}\n{p.out[-1500:]}{p.err[-1500:]}')
         return p
 
-    def setup(self, apps=(('m1', 'site'), ('m2', 'shop')), exclude=(), init=True):
+    def setup(self, apps=(('m1', 'site'), ('m2', 'shop')), exclude=(), init=True, retention=None):
         machines, names = {}, {app for _, app in apps}
         for machine in dict(apps):
             folder = f'{self.home}/{machine}'
@@ -88,7 +88,7 @@ class Bench:
         with open(self.dir + '/password', 'w') as f:
             f.write('test')
         with open(self.dir + '/vault.json', 'w') as f:
-            json.dump({'machines': machines, 'apps': {a: {'password_file': self.dir + '/password'} for a in names}}, f)
+            json.dump({'machines': machines, 'apps': {a: {'password_file': self.dir + '/password'} for a in names}, **({'retention': retention} if retention else {})}, f)
         self.start_vault()
         if init:
             self.run('init', 'site')
@@ -130,11 +130,25 @@ class Bench:
     def kill_vault(self):
         self.vault.kill(), self.vault.wait()
 
+    def admin(self, action, code=200):
+        """What only the owner of the server may do."""
+        r = sh('curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', '-X', 'POST', '--unix-socket', self.srv + '/admin/socket', 'http://vault/' + action)
+        self.check(int(r) == code, f'the owner asks {action}: {code}')
+
+    def wait(self, done, what):
+        limit = time.time() + 60  # the vault deletes nothing in its first 20 seconds
+        while not done() and time.time() < limit:
+            time.sleep(.1)
+        self.check(done(), what)
+
     def restic(self, *args):
         env = {'RESTIC_PASSWORD': 'test', 'PATH': '/usr/bin:/bin', 'HOME': self.dir}
         return subprocess.run([self.bin + '/restic', '-r', self.srv + '/apps/site', '--no-cache', *args], env=env, capture_output=True, text=True)
 
     def verify(self):
+        self.kill_vault()
+        with open(self.srv + '/lock') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # a restic that the vault started may still be deleting
         r = self.restic('check', '--read-data')
         self.check(r.returncode == 0, 'official restic check --read-data' + ('' if r.returncode == 0 else '\n' + (r.stdout + r.stderr)[-900:]))
 
@@ -473,6 +487,73 @@ def signed(b):
     os.rename(b.dir + '/two', snapshots + two)
 
 
+def retention(b):
+    """Old backups go to the trash and then away, but never one with Keep or one of the last 3 good ones."""
+    week, state, big = 7 * 24 * 3600 * 1000, b.srv + '/state/site.json', b.home + '/data/big.bin'
+    proxy = Proxy(b)
+    blob(big, 10, 0), b.setup(retention={'daily': 1, 'weekly': 0, 'monthly': 0})
+    live = lambda: [x['backup'] for x in b.backups() if not x['trashed']]
+    status = lambda: {x['backup']: (x['keep'], x['trashed'] and x['trashed']['by']) for x in b.backups()}
+
+    def change_state(change):
+        b.kill_vault()
+        book = json.load(open(state))
+        change(book), write(state, json.dumps(book)), b.start_vault()
+
+    b.run('now', 'site'), b.run('keep', 'site', '1')
+    for n in range(2, 7):
+        blob(big, 10, n), b.run('now', 'site')
+    b.wait(lambda: status() == {1: (True, None), 2: (False, 'retention'), 3: (False, 'retention'), 4: (False, None), 5: (False, None), 6: (False, None)}, 'the policy, the last 3 and Keep decide what goes to the trash')
+    b.run('restore', 'site', '2', '--target', b.home + '/back')
+    b.check(os.path.getsize(b.home + '/back' + big) == 10 * MB, 'a backup in the trash can still be restored')
+    b.check('trash' in b.run('keep', 'site', '2', code=1).err, 'a machine cannot take a backup out of the trash')
+    b.check(b.ask('POST', '/site/backups/1/unkeep') == 400 and b.ask('POST', '/site/backups/4/trash') == 400, 'a machine cannot remove Keep or use the trash')
+    b.check(b.ask('POST', '/site/backups/4/keep', machine='m2') == 403, 'a machine cannot touch the backups of another app')
+    b.check(stat.S_IMODE(os.stat(b.srv + '/admin').st_mode) == 0o700, 'only the owner of the server can reach the admin socket')
+    b.admin('site/1/trash', 409), b.admin('site/9/keep', 404), b.admin('other/1/keep', 404), b.admin('site/3/untrash', 200), b.admin('site/5/trash', 200)
+    b.check(live() == [1, 3, 4, 6] and status()[3] == (True, None), 'the owner can use the trash, and what comes back stays')
+
+    proxy.block = b'/run/finish'
+    p = b.agent('now', 'site', stderr=subprocess.PIPE)
+    b.check(proxy.lost.wait(30), 'a backup is sent but not confirmed')
+    p.send_signal(signal.SIGTERM), p.wait(60)
+    proxy.block = None
+    b.run('now', 'site')
+    b.check(len(b.restic_snapshots()) == 8, 'its snapshot is still there')
+    before = b.stored()
+
+    def age(book):
+        for backup in book['backups']:
+            if backup['trashed']:
+                backup['trashed']['age_ms'] = week - 3600 * 1000 * (backup['number'] == 5)
+        book['loose'] = {k: week for k in book['loose']}
+    b.check(len(json.load(open(state))['loose']) == 1, 'the server knows about it')
+    b.kill_vault()
+    restic, hold = b.bin + '/restic', b.dir + '/hold-'
+    os.rename(restic, restic + '.real')
+    write(restic, f"""#!/bin/sh
+{restic}.real "$@"; code=$?
+for step in forget prune; do
+    case " $* " in *" $step "*) [ -e {hold}$step ] && mv {hold}$step {hold}$step.reached && sleep 1;; esac
+done
+exit $code
+"""), os.chmod(restic, 0o755), write(hold + 'forget', ''), write(hold + 'prune', '')
+    b.start_vault(), change_state(age)
+    write(b.srv + '/state/site.run', '{"machine": "m1", "before": []}')  # of a machine that has been silent for days
+    for step in ('forget', 'prune'):
+        b.wait(lambda: os.path.exists(f'{hold}{step}.reached'), f'after 7 days the trash is emptied, and the server stops just after `{step}`')
+        b.kill_vault()
+        b.check([x['number'] for x in json.load(open(state))['backups'] if x['trashed']] == [5], 'the list does not offer what may be gone')
+        b.start_vault()
+    b.wait(lambda: json.load(open(state))['loose'] == {}, 'then it starts again and finishes')
+    b.check(not os.path.exists(b.srv + '/state/site.run'), 'a machine whose data may be gone cannot finish its backup any more')
+    b.check(sorted(status()) == [1, 3, 4, 5, 6, 8], 'and nothing is deleted an hour too early')
+    b.check(len(b.restic_snapshots()) == 6 and b.stored() < before - 9 * MB, f'the space is free: {before // MB} MB before, {b.stored() // MB} MB now')
+    for n in (1, 4, 8):
+        b.run('restore', 'site', str(n), '--target', f'{b.home}/back{n}')
+    b.check(os.path.getsize(b.home + '/back4' + big) == 10 * MB, 'the others can still be restored')
+
+
 def full_disk(b):
     """Almost no free space, 1 GB of memory, no root."""
     data = 1500
@@ -613,7 +694,7 @@ def rules(b):
     b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, full_disk, full_server, slow_connection, restore, rules)}
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, retention, full_disk, full_server, slow_connection, restore, rules)}
 
 
 def main():

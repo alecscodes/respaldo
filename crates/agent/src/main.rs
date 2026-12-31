@@ -50,6 +50,12 @@ enum Command {
     },
     /// Show the backups of an app
     List { app: String },
+    /// Never delete this backup automatically. Only the owner of the server can undo it
+    Keep {
+        app: String,
+        /// Number from `respaldo list`
+        backup: u64,
+    },
     /// Copy a backup into a folder. It never writes over the original files by itself
     Restore {
         app: String,
@@ -96,6 +102,7 @@ async fn run(args: Args) -> Result<ExitCode> {
         Command::Init { app } => backup::init(&config, &app).await,
         Command::Now { app, label } => backup::now(&config, &app, label.as_deref(), args.json).await,
         Command::List { app } => backup::list(&config, &app, args.json).await,
+        Command::Keep { app, backup } => backup::keep(&config, &app, backup).await,
         Command::Restore { app, backup, target, only, unverified } => {
             backup::restore(&config, &app, backup, &target, &only, unverified).await
         }

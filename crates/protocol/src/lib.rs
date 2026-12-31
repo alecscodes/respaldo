@@ -103,7 +103,27 @@ pub struct Backup {
     /// When the vault confirmed it. The clock of a machine can be wrong.
     pub time_ms: u64,
     pub machine: String,
+    /// Never removed automatically.
+    #[serde(default)]
+    pub keep: bool,
+    #[serde(default)]
+    pub trashed: Option<Trashed>,
     pub proof: Proof,
+}
+
+/// A backup in the trash can still be brought back.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Trashed {
+    /// Counted while the vault runs, so that a wrong clock cannot empty the trash.
+    pub age_ms: u64,
+    pub by: TrashedBy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrashedBy {
+    Retention,
+    Owner,
 }
 
 /// Where a machine sends a [`Finish`]. Part of what it signs.
@@ -223,7 +243,7 @@ mod tests {
         let body_hash = &sha256_hex(b"{}");
         let signature = Signed { target: "/site/run/finish", body_hash, ..request() }.sign(&key);
         let proof = Proof { time_ms: 1, nonce, signature, body };
-        let good = Backup { number: 1, time_ms: 600_001, machine: "m1".into(), proof };
+        let good = Backup { number: 1, time_ms: 600_001, machine: "m1".into(), keep: false, trashed: None, proof };
         assert!(good.is_signed_by(&public, "site"));
         assert!(!good.is_signed_by(&public, "other"));
         assert!(!good.is_signed_by(&hex::encode([8; 32]), "site"));

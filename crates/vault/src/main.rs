@@ -1,7 +1,10 @@
 //! The vault receives, stores and serves backups. Machines have no way to delete or replace data.
 
+mod admin;
 mod auth;
+mod maintenance;
 mod registry;
+mod retention;
 mod runs;
 mod store;
 
@@ -22,6 +25,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio::fs;
 
@@ -60,6 +64,9 @@ struct Args {
 struct Config {
     machines: HashMap<String, Machine>,
     apps: HashMap<String, AppConfig>,
+    /// For the apps that do not have their own.
+    #[serde(default)]
+    retention: retention::Policy,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +80,7 @@ struct Machine {
 #[serde(deny_unknown_fields)]
 struct AppConfig {
     password_file: PathBuf,
+    retention: Option<retention::Policy>,
 }
 
 struct Vault {
@@ -86,6 +94,8 @@ struct Vault {
     nonces: auth::Nonces,
     runs: runs::Runs,
     registry: registry::Registry,
+    /// Held while the vault cleans up.
+    cleaning: tokio::sync::Mutex<()>,
     uploads: store::Uploads,
 }
 
@@ -157,14 +167,24 @@ async fn route(vault: &Arc<Vault>, request: &Parts, body: Body) -> Res<Response>
         }
         (&Method::POST, ["run", "finish"]) => {
             runs::finish(vault, app, caller, body).await?;
+            let (vault, app) = (vault.clone(), app.to_string());
+            tokio::spawn(async move { maintenance::clean(&vault, &app, Duration::ZERO).await });
+            return Ok(StatusCode::OK.into_response());
+        }
+        (&Method::POST, ["backups", number, "keep"]) => {
+            let number = number.parse().map_err(|_| BAD_PATH)?;
+            vault.registry.change(vault, app, |book| book.keep(number)).await?;
             return Ok(StatusCode::OK.into_response());
         }
         (&Method::GET, ["backups"]) => {
             // After the disk was not mounted, "no backups yet" would be a false answer.
             runs::require_app(vault, app).await?;
-            return Ok(vault.registry.list(app).await.into_response());
+            return Ok(vault.registry.list(app).await?.into_response());
         }
-        (&Method::GET, [kind]) if KINDS.contains(kind) => return store::list(repo.join(kind)).await,
+        (&Method::GET, [kind]) if KINDS.contains(kind) => {
+            vault.runs.reading(app, &caller.machine)?;
+            return store::list(repo.join(kind)).await;
+        }
         (_, ["config"]) => ("config", repo.join("config")),
         (_, [kind, name]) if KINDS.contains(kind) && valid_hash(name) => {
             if request.method == Method::POST && *name != caller.body_hash {
@@ -175,6 +195,9 @@ async fn route(vault: &Arc<Vault>, request: &Parts, body: Body) -> Res<Response>
         }
         _ => return Err(BAD_PATH),
     };
+    if request.method == Method::GET {
+        vault.runs.reading(app, &caller.machine)?;
+    }
     match request.method {
         Method::HEAD => store::size(&path).await,
         Method::GET => {
@@ -277,9 +300,13 @@ async fn main() -> anyhow::Result<()> {
         config,
         started: now_ms(),
         nonces: Default::default(),
+        cleaning: Default::default(),
     };
+    let vault = Arc::new(vault);
+    admin::listen(vault.clone())?;
+    tokio::spawn(maintenance::every_hour(vault.clone()));
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     println!("listening on {}", listener.local_addr()?);
-    axum::serve(listener, Router::new().fallback(handle).with_state(Arc::new(vault))).await?;
+    axum::serve(listener, Router::new().fallback(handle).with_state(vault)).await?;
     Ok(())
 }

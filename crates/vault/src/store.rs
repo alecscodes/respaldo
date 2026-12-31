@@ -100,6 +100,17 @@ pub async fn replace(path: &Path, content: &[u8]) -> std::io::Result<()> {
     sync_folder(path).await
 }
 
+/// Removes a file of the vault itself, also when it is not there.
+pub async fn remove(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => {
+            removed?;
+            sync_folder(path).await
+        }
+    }
+}
+
 /// The names of the files in a folder. None if it is not there.
 pub async fn names(folder: &Path) -> std::io::Result<Vec<String>> {
     let mut entries = match fs::read_dir(folder).await {
