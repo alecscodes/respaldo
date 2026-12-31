@@ -15,6 +15,7 @@ use respaldo_protocol::{
     Backup, Finish, H_BODY, H_MACHINE, H_NONCE, H_SIGNATURE, H_TIME, MAX_BODY, Signed, finish_path, now_ms, sha256_hex,
     warn,
 };
+use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -47,6 +48,22 @@ pub struct Link {
 }
 
 type Answer = (StatusCode, HeaderMap, Bytes);
+
+#[derive(Deserialize)]
+pub struct Confirmed {
+    /// What the owner should know about the space on the server.
+    #[serde(deserialize_with = "harmless")]
+    pub notice: Option<String>,
+}
+
+fn harmless<'de, D: serde::Deserializer<'de>>(notice: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(notice)?.map(|text| readable(text.as_bytes())))
+}
+
+/// Text of the server, without anything that could control the terminal.
+fn readable(text: &[u8]) -> String {
+    String::from_utf8_lossy(text).replace(char::is_control, " ")
+}
 
 impl Link {
     pub fn new(config: &Config) -> Result<Arc<Self>> {
@@ -110,7 +127,7 @@ impl Link {
             let problem = match self.once(&method, target, headers, &body, &body_hash).await {
                 Ok(answer) if answer.0 == StatusCode::INSUFFICIENT_STORAGE => return Ok(answer),
                 Ok(answer) if !answer.0.is_server_error() && answer.0 != StatusCode::TOO_EARLY => return Ok(answer),
-                Ok((status, _, text)) => format!("the server answered {status}: {}", String::from_utf8_lossy(&text)),
+                Ok((status, _, text)) => format!("the server answered {status}: {}", readable(&text)),
                 Err(e) => format!("{e:#}"),
             };
             if self.gave_up.load(Ordering::Relaxed) || start.elapsed() + wait > PATIENCE {
@@ -125,7 +142,7 @@ impl Link {
     async fn ask(&self, method: Method, target: &str, body: String) -> Result<(StatusCode, Bytes)> {
         let (status, _, body) = self.send(method, target, &HeaderMap::new(), body.into()).await?;
         if !status.is_success() {
-            bail!("the server refused: {}", String::from_utf8_lossy(&body));
+            bail!("the server refused: {}", readable(&body));
         }
         Ok((status, body))
     }
@@ -151,9 +168,10 @@ impl Link {
     }
 
     /// Until the server has confirmed it, a backup does not count.
-    pub async fn finish(&self, app: &str, finish: &Finish) -> Result<()> {
-        let target = finish_path(app);
-        self.ask(Method::POST, &target, serde_json::to_string(finish)?).await.map(drop)
+    pub async fn finish(&self, app: &str, finish: &Finish) -> Result<Confirmed> {
+        let body = serde_json::to_string(finish)?;
+        let (_, answer) = self.ask(Method::POST, &finish_path(app), body).await?;
+        Ok(serde_json::from_slice(&answer)?)
     }
 
     pub async fn keep(&self, app: &str, number: u64) -> Result<()> {
@@ -200,7 +218,7 @@ async fn forward(State(link): State<Arc<Link>>, request: Request) -> Response {
     match link.send(parts.method, &parts.uri.to_string(), &parts.headers, body).await {
         // Restic would go on trying for 15 minutes, unless it gets a code that it takes as final.
         Ok((status @ (StatusCode::CONFLICT | StatusCode::INSUFFICIENT_STORAGE), _, text)) => {
-            link.told.call_once(|| warn(format!("respaldo: the server refused: {}", String::from_utf8_lossy(&text))));
+            link.told.call_once(|| warn(format!("respaldo: the server refused: {}", readable(&text))));
             if status == StatusCode::CONFLICT { StatusCode::FORBIDDEN } else { status }.into_response()
         }
         Ok((status, headers, body)) => {

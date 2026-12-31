@@ -44,9 +44,16 @@ impl Book {
         self.backups.push(backup);
     }
 
-    /// Moves to the trash what the policy no longer needs, and out of it what was there for 7 days.
+    /// Moves to the trash what the policy no longer needs, and out of it what was there for 7 days. To
+    /// make room, what the policy put there does not wait. What the owner put there always does.
     /// Returns the numbers of both. `snapshots` are those on disk.
-    pub fn clean(&mut self, policy: Policy, passed: Duration, snapshots: Vec<String>) -> (Vec<u64>, Vec<u64>) {
+    pub fn clean(
+        &mut self,
+        policy: Policy,
+        passed: Duration,
+        snapshots: Vec<String>,
+        make_room: bool,
+    ) -> (Vec<u64>, Vec<u64>) {
         let passed = passed.as_millis() as u64;
         let surplus = surplus(&self.backups, policy);
         let (mut added, mut gone) = (vec![], vec![]);
@@ -62,7 +69,8 @@ impl Book {
                 }
                 Some(trashed) => Some(Trashed { age_ms: trashed.age_ms + passed, ..trashed }),
             };
-            if backup.trashed.as_ref().is_some_and(|t| t.age_ms >= TRASH_MS) {
+            let done = |t: &Trashed| t.age_ms >= TRASH_MS || make_room && t.by == TrashedBy::Retention;
+            if backup.trashed.as_ref().is_some_and(done) {
                 gone.push(backup.number);
             }
         }
@@ -87,6 +95,15 @@ impl Book {
         self.loose.retain(|id, _| !snapshots.contains(id));
     }
 
+    /// Takes a backup out of the trash for good, at the next cleaning.
+    pub fn delete(&mut self, number: u64) -> Res<()> {
+        match &mut self.find(number)?.trashed {
+            Some(trashed) => trashed.age_ms = TRASH_MS,
+            None => return Err((StatusCode::CONFLICT, "only a backup in the trash can be deleted")),
+        }
+        Ok(())
+    }
+
     /// Machines may do this too. Only the owner can undo it.
     pub fn keep(&mut self, number: u64) -> Res<()> {
         let backup = self.find(number)?;
@@ -108,6 +125,13 @@ impl Book {
 
 fn snapshots_of(backup: &Backup) -> impl Iterator<Item = String> + use<> {
     Finish::parse(&backup.proof.body).expect("checked when it was confirmed").parts.into_values()
+}
+
+pub struct Held {
+    pub number: u64,
+    pub keep: bool,
+    pub trashed: bool,
+    pub snapshots: Vec<String>,
 }
 
 /// Every change goes through this lock, so that two of them never write the same file at once.
@@ -142,6 +166,17 @@ impl Registry {
     pub async fn list(&self, app: &str) -> Res<String> {
         let books = self.0.lock().await;
         Ok(serde_json::to_string(&books.get(app).ok_or(NO_APP)?.backups).expect("plain data"))
+    }
+
+    /// The backups that take up space.
+    pub async fn held(&self, app: &str) -> Vec<Held> {
+        let held = |b: &Backup| Held {
+            number: b.number,
+            keep: b.keep,
+            trashed: b.trashed.is_some(),
+            snapshots: snapshots_of(b).collect(),
+        };
+        self.0.lock().await[app].backups.iter().map(held).collect()
     }
 
     /// The number that the last run got.
@@ -198,12 +233,12 @@ mod tests {
         let on_disk = || (1..=9).map(id).collect();
         let policy = Policy::default();
         // Day 3 is Sunday 4 January 1970, so week 1 keeps it, and 9 days keep 3 to 9.
-        assert_eq!(book.clean(policy, HOUR, on_disk()), (vec![1, 2], vec![]));
+        assert_eq!(book.clean(policy, HOUR, on_disk(), false), (vec![1, 2], vec![]));
         for _ in 0..7 * 24 - 1 {
-            assert_eq!(book.clean(policy, HOUR, on_disk()), (vec![], vec![]));
+            assert_eq!(book.clean(policy, HOUR, on_disk(), false), (vec![], vec![]));
         }
         assert_eq!(book.expired(), Vec::<String>::new());
-        assert_eq!(book.clean(policy, HOUR, on_disk()), (vec![], vec![1, 2]));
+        assert_eq!(book.clean(policy, HOUR, on_disk(), false), (vec![], vec![1, 2]));
         let mut expired = book.expired();
         expired.sort();
         assert_eq!(expired, [id(1), id(2)]);
@@ -217,7 +252,7 @@ mod tests {
         let on_disk = || vec![id(1), id(50)];
         for _ in 0..=7 * 24 {
             assert_eq!(book.expired(), Vec::<String>::new());
-            book.clean(policy, HOUR, on_disk());
+            book.clean(policy, HOUR, on_disk(), false);
         }
         assert_eq!(book.expired(), [id(50)]);
     }
@@ -225,24 +260,34 @@ mod tests {
     #[test]
     fn a_snapshot_that_is_confirmed_late_stays() {
         let (mut book, policy) = (book(1), Policy::default());
-        book.clean(policy, HOUR, vec![id(1), id(2)]);
+        book.clean(policy, HOUR, vec![id(1), id(2)], false);
         book.add(super::tests::book(2).backups.remove(1));
-        book.clean(policy, 1000 * HOUR, vec![id(1), id(2)]);
+        book.clean(policy, 1000 * HOUR, vec![id(1), id(2)], false);
         assert_eq!(book.expired(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn to_make_room_only_the_trash_of_the_policy_goes_early() {
+        let mut book = book(9);
+        book.backups[4].trashed = Some(Trashed { age_ms: 0, by: TrashedBy::Owner });
+        let on_disk = (1..=9).map(id).collect();
+        assert_eq!(book.clean(Policy::default(), HOUR, on_disk, true), (vec![1], vec![1]));
+        assert_eq!(book.expired(), [id(1)]);
+        assert!(book.backups.iter().any(|b| b.number == 5));
     }
 
     #[test]
     fn a_changed_policy_takes_backups_out_of_the_trash_again() {
         let mut book = book(9);
         let on_disk = || (1..=9).map(id).collect();
-        assert_eq!(book.clean(Policy::default(), HOUR, on_disk()), (vec![1, 2], vec![]));
-        assert_eq!(book.clean(Policy::default(), HOUR, on_disk()), (vec![], vec![]));
+        assert_eq!(book.clean(Policy::default(), HOUR, on_disk(), false), (vec![1, 2], vec![]));
+        assert_eq!(book.clean(Policy::default(), HOUR, on_disk(), false), (vec![], vec![]));
         assert_eq!(
             book.backups[0].trashed,
             Some(Trashed { age_ms: HOUR.as_millis() as u64, by: TrashedBy::Retention })
         );
         let more = serde_json::from_str(r#"{"daily":9,"weekly":0,"monthly":0}"#).unwrap();
-        assert_eq!(book.clean(more, HOUR, on_disk()), (vec![], vec![]));
+        assert_eq!(book.clean(more, HOUR, on_disk(), false), (vec![], vec![]));
         assert_eq!(book.backups[0].trashed, None);
     }
 }

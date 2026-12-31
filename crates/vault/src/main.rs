@@ -6,6 +6,7 @@ mod maintenance;
 mod registry;
 mod retention;
 mod runs;
+mod space;
 mod store;
 
 use anyhow::{Context, bail, ensure};
@@ -25,7 +26,6 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 use tokio::fs;
 
@@ -67,6 +67,10 @@ struct Config {
     /// For the apps that do not have their own.
     #[serde(default)]
     retention: retention::Policy,
+    /// How much the backups of an app may use, for the apps that do not have their own limit.
+    limit_mb: Option<u64>,
+    /// Space on the disk that new backups may not use. The vault needs some to delete old ones.
+    reserve_mb: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +85,7 @@ struct Machine {
 struct AppConfig {
     password_file: PathBuf,
     retention: Option<retention::Policy>,
+    limit_mb: Option<u64>,
 }
 
 struct Vault {
@@ -96,6 +101,10 @@ struct Vault {
     registry: registry::Registry,
     /// Held while the vault cleans up.
     cleaning: tokio::sync::Mutex<()>,
+    /// What was last said about the space of each app.
+    notices: std::sync::Mutex<HashMap<String, Option<String>>>,
+    /// The space that each app used after the last time its data was cleaned up.
+    pruned: std::sync::Mutex<HashMap<String, u64>>,
     uploads: store::Uploads,
 }
 
@@ -167,9 +176,9 @@ async fn route(vault: &Arc<Vault>, request: &Parts, body: Body) -> Res<Response>
         }
         (&Method::POST, ["run", "finish"]) => {
             runs::finish(vault, app, caller, body).await?;
-            let (vault, app) = (vault.clone(), app.to_string());
-            tokio::spawn(async move { maintenance::clean(&vault, &app, Duration::ZERO).await });
-            return Ok(StatusCode::OK.into_response());
+            let notice = maintenance::notice(vault, app).await;
+            maintenance::clean_now(vault, app);
+            return Ok(serde_json::json!({ "notice": notice }).to_string().into_response());
         }
         (&Method::POST, ["backups", number, "keep"]) => {
             let number = number.parse().map_err(|_| BAD_PATH)?;
@@ -301,6 +310,8 @@ async fn main() -> anyhow::Result<()> {
         started: now_ms(),
         nonces: Default::default(),
         cleaning: Default::default(),
+        notices: Default::default(),
+        pruned: Default::default(),
     };
     let vault = Arc::new(vault);
     admin::listen(vault.clone())?;
