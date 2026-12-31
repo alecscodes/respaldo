@@ -4,7 +4,7 @@
 Root is only needed to prepare the test: a small disk, a memory limit and a separate user. Respaldo
 itself always runs as that user. Every scenario ends with an official `restic check --read-data`.
 """
-import hashlib, http.client, json, os, random, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
+import hashlib, http.client, json, os, random, re, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.environ.get('RESPALDO_BIN', ROOT + '/target/x86_64-unknown-linux-musl/release')
@@ -437,6 +437,42 @@ def confirmed(b):
     b.check([x['backup'] for x in b.backups()] == [1, 2], 'and after a new start everything is there')
 
 
+def signed(b):
+    """The server is not trusted when a backup is restored."""
+    os.makedirs(b.home + '/data'), write(b.home + '/data/f.txt', 'first'), b.setup(apps=(('m1', 'site'), ('m2', 'site'))), b.run('now', 'site')
+    write(b.home + '/data/f.txt', 'second'), b.run('now', 'site')
+    back, target = lambda: open(f'{b.home}/back{b.home}/data/f.txt').read(), ('--target', b.home + '/back')
+    config, machines = b.home + '/m2/config.toml', json.load(open(b.dir + '/vault.json'))['machines']
+    b.check('[trust]' in b.run('restore', 'site', *target, code=1, machine='m2').err, 'another machine needs the public key of the first one')
+    b.check([x['verified'] for x in b.backups()] == [True, True], 'the machine recognizes its own backups')
+    text = open(config).read()
+    write(config, text + f'\n[trust]\nm1 = ["{machines["m2"]["public"]}"]\n')
+    b.check('signature' in b.run('restore', 'site', *target, code=1, machine='m2').err, 'with the wrong key it refuses')
+    write(config, text + f'\n[trust]\nm1 = ["{machines["m2"]["public"]}", "{machines["m1"]["public"]}"]\n')
+    b.run('restore', 'site', *target, machine='m2')
+    b.check(back() == 'second', 'with the right key it restores'), shutil.rmtree(b.home + '/back')
+
+    book = json.load(open(b.srv + '/state/site.json'))
+    first, second = book['backups']
+    other = {**second, 'proof': {**second['proof'], 'body': first['proof']['body']}}
+    for what, latest in (('with other content', other), ('that is an old one with a new date', {**second, 'proof': first['proof'], 'time_ms': second['time_ms'] + 86_400_000}), ('that is an old one with a new number', {**first, 'number': 2})):
+        b.kill_vault(), write(b.srv + '/state/site.json', json.dumps({**book, 'backups': [first, latest]})), b.start_vault()
+        r = b.run('restore', 'site', *target, code=1)
+        b.check(re.search('signature|damaged', r.err) and not os.path.exists(b.home + '/back'), f'a backup {what} is refused, and nothing is written')
+        b.check(b.run('list', 'site', code=None).returncode == 1 or [x['verified'] for x in b.backups()] == [True, False], 'the list says so too')
+    b.kill_vault(), write(b.srv + '/state/site.json', json.dumps(book)), b.start_vault()
+    write(config, text)
+    b.run('restore', 'site', *target, '--unverified', machine='m2')
+    b.check(back() == 'second', 'with --unverified the owner can still get the data'), shutil.rmtree(b.home + '/back')
+    one, two = (json.loads(x['proof']['body'])['parts']['files'] for x in (first, second))
+    snapshots = b.srv + '/apps/site/snapshots/'
+    os.rename(snapshots + two, b.dir + '/two'), shutil.copy(snapshots + one, snapshots + two)
+    shutil.rmtree(b.home + '/m1/state/cache')
+    b.run('restore', 'site', *target, code=1)
+    b.check(not os.path.exists(f'{b.home}/back{b.home}/data/f.txt'), 'a snapshot whose content was replaced is refused')
+    os.rename(b.dir + '/two', snapshots + two)
+
+
 def full_disk(b):
     """Almost no free space, 1 GB of memory, no root."""
     data = 1500
@@ -577,7 +613,7 @@ def rules(b):
     b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, full_disk, full_server, slow_connection, restore, rules)}
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, full_disk, full_server, slow_connection, restore, rules)}
 
 
 def main():

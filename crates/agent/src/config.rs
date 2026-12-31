@@ -25,6 +25,9 @@ struct File {
     state_dir: Option<PathBuf>,
     #[serde(default)]
     apps: BTreeMap<String, App>,
+    /// The public keys of other machines, and the earlier ones of this machine, to restore what they backed up.
+    #[serde(default)]
+    trust: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +47,7 @@ pub struct Config {
     pub restic: PathBuf,
     pub state: PathBuf,
     apps: BTreeMap<String, App>,
+    trust: BTreeMap<String, Vec<String>>,
 }
 
 impl Config {
@@ -52,6 +56,13 @@ impl Config {
             let known: Vec<&str> = self.apps.keys().map(String::as_str).collect();
             format!("there is no app {name:?} in the configuration (known: {})", known.join(", "))
         })
+    }
+
+    /// The public keys of a machine, now and earlier. They come from here and never from the server, which
+    /// could give any key.
+    pub fn public(&self, machine: &str) -> Vec<String> {
+        let own = (machine == self.machine).then(|| hex::encode(self.key.verifying_key().to_bytes()));
+        own.into_iter().chain(self.trust.get(machine).into_iter().flatten().cloned()).collect()
     }
 }
 
@@ -148,6 +159,7 @@ pub fn load(path: &Path) -> Result<Config> {
         restic: file.restic.map_or_else(find_restic, |r| folder.join(r)),
         state,
         apps,
+        trust: file.trust,
     })
 }
 
