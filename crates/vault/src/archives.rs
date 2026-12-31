@@ -218,6 +218,7 @@ pub async fn start(vault: &Vault, app: &str, order: Order) -> Res<String> {
         return Err((StatusCode::INSUFFICIENT_STORAGE, "the server does not have enough space for these files"));
     }
     space::require_account(vault, app)?;
+    vault.registry.require_room(app).await?;
     if !vault.settings.now().apps.contains_key(app) {
         crate::add(vault, app, None).await?;
     }
@@ -234,7 +235,10 @@ pub async fn start(vault: &Vault, app: &str, order: Order) -> Res<String> {
         book.uploads.insert(upload.clone(), Default::default());
         Ok(())
     };
-    vault.registry.change(vault, app, open).await?;
+    if let Err(e) = vault.registry.change(vault, app, open).await {
+        forget(vault, &upload).await.map_err(io)?;
+        return Err(e);
+    }
     vault.uploading.arrived.notify_one(); // when all files are empty, no piece will arrive
     Ok(upload)
 }
@@ -266,7 +270,7 @@ pub async fn ticket(vault: &Vault, app: &str, upload: &str) -> Res<String> {
     if !vault.registry.read(app, open).await?? {
         return Err(NO_UPLOAD);
     }
-    Ok(vault.uploading.tickets.give((app.into(), upload.into())))
+    Ok(vault.uploading.tickets.give(app, (app.into(), upload.into())))
 }
 
 fn use_ticket(vault: &Vault, ticket: &str) -> Res<(String, String)> {
@@ -383,11 +387,8 @@ async fn advance(vault: &Arc<Vault>, app: &str, upload: &str, done: &[String]) -
     }
     let claim = vault.claim(app, UPLOADER).context("the app is in use")?;
     // Nobody else works in this repository now, see `claim`.
-    let new = !vault.repo(app).join("config").exists();
+    let new = !vault.is_set_up(app).await;
     if new {
-        // All that was in it would be lost without a word. Its disk may not be there.
-        let empty = vault.registry.read(app, |book| book.used().is_empty()).await.map_err(refused)?;
-        ensure!(empty, "{} is missing", vault.repo(app).display());
         crate::remove_keys(vault, app).await?;
     }
     let (work, id, parts) = (vault.clone(), app.to_string(), done.to_vec());

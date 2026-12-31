@@ -25,6 +25,6 @@ The `attack` scenario in [tests/e2e/run.py](tests/e2e/run.py) tries to break the
 - **Someone who controls a machine** can read its files, use its key, and add useless backups to its own apps and mark them Keep. They cannot delete the earlier ones: retention keeps one for each earlier day, and what it removes stays in the trash for 7 days, or less when the space runs out. They can also fill the disk of the server up to its reserve, and then no machine can back up until you act. The vault warns before that, and `limit_mb` makes it warn earlier for one app.
 - **Someone who controls the server** can read, hide and delete the backups. They cannot change one without `restore` noticing. They can read them because the vault holds their passwords. It needs them to repair and, later, to show files in the panel.
 - **Someone who controls the panel** can let in a machine of their own, and with it read and download the backups. They cannot delete them within the 7 days.
-- **Not built yet:** two-factor sign-in and the off-site copy. They are in the [roadmap](docs/roadmap.md).
+- **Not built yet:** two-factor sign-in. It is in the [roadmap](docs/roadmap.md).
 
 Nobody outside the project has audited this code.

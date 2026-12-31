@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use axum::http::StatusCode;
-use respaldo_protocol::{Backup, Clock, Finish, Trashed, TrashedBy};
+use respaldo_protocol::{Backup, Clock, Finish, Trashed, TrashedBy, account};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -48,8 +48,30 @@ pub struct Book {
     hold_ms: u64,
     /// Uploads from a browser that are not complete yet.
     pub uploads: BTreeMap<String, Upload>,
+    /// What a daily check found, until it is right again.
+    pub damage: Option<Damage>,
+    /// The backups in which most files were gone or different, and what was wrong with them. Until the owner accepts it.
+    pub upheavals: BTreeMap<u64, String>,
+    /// The newest backup of each machine that was compared with the one before it.
+    pub compared: BTreeMap<String, u64>,
+    /// How many daily checks are done, and when the last one was.
+    pub checks: u64,
+    pub checked_ms: Option<u64>,
     /// How long ago the owner removed the app.
     pub removed_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Damage {
+    /// What restic says.
+    pub text: String,
+    /// The files of the repository that were damaged, also those that are taken out by now.
+    pub files: BTreeSet<String>,
+    /// The backups that need the damaged files, with one of the files in them.
+    pub backups: BTreeMap<u64, String>,
+    /// The owner knows, and old backups are deleted again.
+    pub accepted: bool,
 }
 
 /// What an upload already has in the repository.
@@ -87,6 +109,11 @@ impl Default for Book {
             removed: false,
             hold_ms: 0,
             uploads: BTreeMap::new(),
+            damage: None,
+            upheavals: BTreeMap::new(),
+            compared: BTreeMap::new(),
+            checks: 0,
+            checked_ms: None,
             removed_ms: 0,
         }
     }
@@ -111,17 +138,73 @@ impl Book {
         self.suspects.remove(machine);
     }
 
-    /// What the owner should know about copied keys, if anything.
-    pub fn notice(&self) -> Option<Notice> {
+    /// Nothing is deleted now, because the old backups may be the only good ones.
+    pub fn frozen(&self) -> bool {
+        self.why_frozen().next().is_some()
+    }
+
+    fn why_frozen(&self) -> impl Iterator<Item = Notice> {
+        let damage = self.damage.as_ref().filter(|damage| !damage.accepted).map(|Damage { text, backups, .. }| {
+            let which = backups.last_key_value().map(|(_, file)| {
+                let numbers: Vec<String> = backups.keys().map(u64::to_string).collect();
+                format!(" that backup {} needs, for example for {file}", numbers.join(", "))
+            });
+            let which = which.unwrap_or_default();
+            Notice {
+                kind: "damaged",
+                text: format!(
+                    "the disk of the server has damaged data{which}: {text}. The next backup sends again what is \
+                     still on the machine. Nothing is deleted until this is right again, or until you accept it. \
+                     Also then, no space becomes free before these backups are gone"
+                ),
+            }
+        });
+        let upheavals: Vec<String> =
+            self.upheavals.iter().map(|(number, text)| format!("in backup {number} {text}")).collect();
+        let upheavals = (!upheavals.is_empty()).then(|| Notice {
+            kind: "many-changes",
+            text: format!(
+                "{}. If this is not what you expect, look at the machine. Nothing is deleted until you accept it",
+                upheavals.join(", and ")
+            ),
+        });
+        damage.into_iter().chain(upheavals)
+    }
+
+    /// Notes what was different in a backup, once. The backups of each machine come in their order.
+    pub fn was_compared(&mut self, machine: String, number: u64, upheaval: Option<String>) {
+        if self.compared.get(&machine).is_none_or(|last| number > *last) {
+            self.compared.insert(machine, number);
+            self.upheavals.extend(upheaval.map(|text| (number, text)));
+        }
+    }
+
+    /// Restic does not delete data while a backup is there that has lost some.
+    pub fn is_missing_data(&self) -> bool {
+        let is_there = |number: &u64| self.backups.iter().any(|backup| backup.number == *number);
+        self.damage.as_ref().is_some_and(|damage| damage.backups.keys().any(is_there))
+    }
+
+    /// The owner has seen why nothing is deleted.
+    pub fn accept(&mut self) {
+        if let Some(damage) = &mut self.damage {
+            damage.accepted = true;
+        }
+        self.upheavals.clear();
+    }
+
+    /// What the owner should know.
+    pub fn notices(&self) -> Vec<Notice> {
         let suspects: Vec<String> = self.suspects.iter().map(|(m, n)| format!("{m} (backup {n})")).collect();
-        (!suspects.is_empty()).then(|| Notice {
+        let copied_key = (!suspects.is_empty()).then(|| Notice {
             kind: "copied-key",
             text: format!(
                 "someone else may have the key of {}: the machine did not know the last backup made with it. If you \
                  did not reinstall or restore the machine, give it a new key",
                 suspects.join(", ")
             ),
-        })
+        });
+        copied_key.into_iter().chain(self.why_frozen()).collect()
     }
 
     /// `default` is the policy and the limit of the server.
@@ -180,6 +263,9 @@ impl Book {
         snapshots: Vec<String>,
         make_room: bool,
     ) -> (Vec<u64>, Vec<u64>) {
+        if self.frozen() {
+            return (vec![], vec![]);
+        }
         let passed = passed.as_millis() as u64;
         self.hold_ms = self.hold_ms.saturating_sub(passed);
         let make_room = make_room && self.hold_ms == 0;
@@ -254,6 +340,11 @@ impl Book {
         self.backups.iter_mut().find(|b| b.number == number).ok_or((StatusCode::NOT_FOUND, "there is no such backup"))
     }
 
+    /// About how many bytes of memory it needs. A machine decides how long the text of its backups is.
+    fn weight(&self) -> usize {
+        self.backups.iter().map(|backup| 500 + backup.proof.body.len()).sum::<usize>() + 200 * self.loose.len()
+    }
+
     async fn save(&self, data: &Path, app: &str) -> std::io::Result<()> {
         store::replace(&path(data, app), &serde_json::to_vec(self)?).await
     }
@@ -261,6 +352,26 @@ impl Book {
 
 fn parts_of(backup: &Backup) -> BTreeMap<String, String> {
     Finish::parse(&backup.proof.body).expect("checked when it was confirmed").parts
+}
+
+/// The book of an app as it goes into the off-site copy.
+pub fn copy_of_book(data: &Path, app: &str) -> PathBuf {
+    data.join("offsite").join(format!("{app}.json"))
+}
+
+/// Puts the book of an app in place after it came back from the off-site copy.
+pub fn take_over(data: &Path, app: &str) -> anyhow::Result<()> {
+    let mut book: Book = serde_json::from_slice(&std::fs::read(copy_of_book(data, app))?)?;
+    // Machines may have made backups after this copy, and signed their numbers.
+    book.next += 1000;
+    book.last.clear();
+    // Their pieces were not copied.
+    book.uploads.clear();
+    book.checked_ms = None;
+    std::fs::create_dir_all(data.join("state"))?;
+    // It is not in the copy, and without it machines cannot begin.
+    std::fs::create_dir_all(data.join("apps").join(app).join("locks"))?;
+    Ok(std::fs::write(path(data, app), serde_json::to_vec(&book)?)?)
 }
 
 pub struct Held {
@@ -292,7 +403,7 @@ impl Registry {
         let mut books = HashMap::new();
         for app in apps {
             let (path, repo) = (path(data, app), data.join("apps").join(app));
-            let set_up = repo.join("config").exists();
+            let set_up = repo.join("data").exists();
             let book: Book = match std::fs::read(&path) {
                 Ok(text) => serde_json::from_slice(&text).with_context(|| format!("{} is damaged", path.display()))?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && !set_up => Book::default(),
@@ -312,6 +423,17 @@ impl Registry {
     /// Looks something up in the book of an app.
     pub async fn read<T>(&self, app: &str, read: impl FnOnce(&Book) -> T) -> Res<T> {
         self.0.lock().await.get(app).map(read).ok_or(NO_APP)
+    }
+
+    /// Keeps the books of an account so small that they fit in memory. That is room for some 50000 backups.
+    pub async fn require_room(&self, app: &str) -> Res<()> {
+        const MOST: usize = 32 << 20;
+        let books = self.0.lock().await;
+        let own = books.iter().filter(|(id, _)| account(id) == account(app));
+        if own.map(|(_, book)| book.weight()).sum::<usize>() > MOST {
+            return Err((StatusCode::INSUFFICIENT_STORAGE, "this account has too many backups. Keep fewer of them"));
+        }
+        Ok(())
     }
 
     /// The backups that take up space.
@@ -393,6 +515,66 @@ mod tests {
         assert_eq!(expired, [id(1), id(2)]);
         book.deleted(&expired);
         assert_eq!(book.expired(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn nothing_is_deleted_until_the_owner_accepts_what_happened() {
+        let damage =
+            Some(Damage { text: "pack 1".into(), backups: [(3, "/a.txt".into())].into(), ..Damage::default() });
+        let upheavals = || [(8, "half is gone".into()), (9, "the rest is gone".into())].into();
+        let cases = [
+            (Book { damage: damage.clone(), ..book(9) }, vec!["damaged"]),
+            (Book { upheavals: upheavals(), ..book(9) }, vec!["many-changes"]),
+            (Book { damage, upheavals: upheavals(), ..book(9) }, vec!["damaged", "many-changes"]),
+        ];
+        for (mut book, kinds) in cases {
+            let on_disk = || (1..=9).map(id).collect();
+            assert_eq!(book.clean(Policy::default(), HOUR, on_disk(), true), (vec![], vec![]));
+            // The owner cannot accept what they were not told.
+            assert_eq!(book.notices().iter().map(|notice| notice.kind).collect::<Vec<_>>(), kinds);
+            book.accept();
+            assert_eq!(book.notices(), []);
+            assert_eq!(book.clean(Policy::default(), HOUR, on_disk(), false).0, [1, 2]);
+        }
+    }
+
+    #[test]
+    fn what_was_different_is_noted_once_for_each_machine() {
+        let mut book = book(4);
+        let mut compare = |machine: &str, number| book.was_compared(machine.into(), number, Some("gone".into()));
+        // The files of backup 2 could not be read the first time.
+        compare("m2", 3);
+        compare("m1", 2);
+        assert_eq!(book.upheavals.keys().copied().collect::<Vec<_>>(), [2, 3]);
+        book.accept();
+        book.was_compared("m1".into(), 2, Some("gone".into()));
+        assert_eq!(book.upheavals, BTreeMap::new());
+    }
+
+    #[test]
+    fn data_is_missing_until_the_last_backup_that_needs_it_is_gone() {
+        let mut book = book(2);
+        assert!(!book.is_missing_data());
+        book.damage = Some(Damage { backups: [(1, "/a".into()), (7, "/a".into())].into(), ..Damage::default() });
+        assert!(book.is_missing_data());
+        book.backups.retain(|backup| backup.number != 1);
+        assert!(!book.is_missing_data());
+    }
+
+    #[test]
+    fn a_new_server_gives_no_number_twice_and_forgets_what_was_not_copied() {
+        let data = std::env::temp_dir().join(format!("respaldo-take-over-{}", std::process::id()));
+        std::fs::create_dir_all(data.join("offsite")).unwrap();
+        let mut old = book(2);
+        old.uploads.insert("half".into(), Upload::default());
+        old.checked_ms = Some(1);
+        std::fs::write(data.join("offsite/site.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+        take_over(&data, "site").unwrap();
+        let new: serde_json::Value = serde_json::from_slice(&std::fs::read(path(&data, "site")).unwrap()).unwrap();
+        std::fs::remove_dir_all(&data).unwrap();
+        let expected =
+            Book { next: old.next + 1000, uploads: BTreeMap::new(), last: BTreeMap::new(), checked_ms: None, ..old };
+        assert_eq!(new, serde_json::to_value(expected).unwrap());
     }
 
     #[test]
@@ -489,11 +671,11 @@ mod tests {
         book.check_last("m1", &[3]);
         book.check_last("m1", &[2, 3]); // the answer about 3 was lost
         book.check_last("m2", &[]); // its first backup
-        assert_eq!(book.notice(), None);
+        assert_eq!(book.notices(), []);
         book.backups.clear(); // deleted
         book.check_last("m1", &[2]);
         book.check_last("m2", &[]);
-        assert!(book.notice().unwrap().text.contains("the key of m1 (backup 3)"));
+        assert!(book.notices()[0].text.contains("the key of m1 (backup 3)"));
     }
 
     #[test]

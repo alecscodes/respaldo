@@ -2,7 +2,11 @@
 //! SQLite database beside the settings, because names of files say a lot. Everything in it comes from the backups,
 //! so it can always be made again.
 
-use crate::{Fail, Res, Vault, registry::Held, runs};
+use crate::{
+    Fail, Res, Vault,
+    registry::{Book, Held, sure},
+    runs,
+};
 use anyhow::Context;
 use axum::http::StatusCode;
 use respaldo_protocol::warn;
@@ -20,7 +24,7 @@ use std::{
 /// never changes is one row, whatever the number of backups.
 const TABLES: &str = "
     BEGIN;
-    CREATE TABLE recording (number INTEGER PRIMARY KEY, machine TEXT NOT NULL);
+    CREATE TABLE recording (number INTEGER PRIMARY KEY, machine TEXT NOT NULL, upheaval TEXT);
     CREATE TABLE folder (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
     CREATE TABLE file (
         machine TEXT NOT NULL, part TEXT NOT NULL, folder INTEGER NOT NULL, name TEXT NOT NULL,
@@ -171,6 +175,20 @@ pub async fn update(vault: &Arc<Vault>, app: &str) {
     if let Err(e) = done.await.expect("the task does not panic") {
         warn(format!("{app}: cannot list the files of every backup, trying again in an hour: {e:#}"));
     }
+    let all = |db: &Connection| {
+        let mut query = db.prepare("SELECT machine, number, upheaval FROM recording ORDER BY number")?;
+        query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<(String, u64, Option<String>)>, _>>()
+    };
+    let Ok(all) = ask(vault, app, all).await else { return };
+    // When the list is made again, some backups in between are gone, and those that are left differ more.
+    let note = |book: &mut Book| {
+        for (machine, number, upheaval) in all {
+            book.was_compared(machine, number, upheaval);
+        }
+    };
+    let _ = vault.registry.change(vault, app, sure(note)).await;
 }
 
 /// Not when the disk is full. Without the list of before nothing could be found until there is space again.
@@ -242,6 +260,21 @@ fn catch_up(path: &std::path::Path, held: &[Held], list: impl Fn(&str) -> anyhow
     failed.into_values().next().map_or(Ok(()), Err)
 }
 
+/// Somebody who deletes or encrypts the files of a machine leaves almost nothing as it was. A file that only has
+/// another date is no reason for an alarm, because some programs write all their files again.
+fn upheaval(db: &Connection, number: u64, machine: &str) -> rusqlite::Result<Option<String>> {
+    let (before, lost): (u64, u64) = db.query_row(
+        "SELECT count(*), count(*) FILTER (WHERE gone = ?1 AND NOT EXISTS (SELECT 1 FROM file now
+             WHERE now.folder = file.folder AND now.name = file.name AND now.machine = file.machine
+                 AND now.part = file.part AND now.first = ?1 AND now.size = file.size))
+         FROM file WHERE machine = ?2 AND kind = 'file' AND first < ?1 AND (gone IS NULL OR gone = ?1)",
+        params![number, machine],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let many = lost >= 100 && lost * 2 >= before;
+    Ok(many.then(|| format!("{lost} of the {before} files of {machine} are gone or different")))
+}
+
 /// Compares a backup with the last one of the same machine, and writes down only what is different.
 fn add(db: &Transaction, backup: &Held, list: impl Fn(&str) -> anyhow::Result<Nodes>) -> anyhow::Result<()> {
     let Held { number, machine, parts, .. } = backup;
@@ -298,7 +331,8 @@ fn add(db: &Transaction, backup: &Held, list: impl Fn(&str) -> anyhow::Result<No
              AND f.folder = now.folder AND f.name = now.name)",
         params![number, machine],
     )?;
-    db.execute("INSERT INTO recording VALUES (?, ?)", params![number, machine])?;
+    let upheaval = upheaval(db, *number, machine)?;
+    db.execute("INSERT INTO recording VALUES (?, ?, ?)", params![number, machine, upheaval])?;
     db.execute_batch("DROP TABLE now; DROP TABLE same;")?;
     Ok(())
 }
@@ -540,6 +574,33 @@ mod tests {
             let list = |_: &str| files(&["/\u{fffd} 1 01:00:00Z", "/\u{fffd} 1 01:00:00Z", "/a 1 01:00:00Z"]);
             catch_up(path, &[held(1, "a.m1"), held(2, "a.m1")], list).unwrap();
             assert_eq!(folder(&open(path).unwrap(), 2, None, "/", 0).unwrap().len(), 2);
+        });
+    }
+
+    #[test]
+    fn it_sees_when_most_files_are_gone_or_different() {
+        with_catalogue("upheaval", |path| {
+            // A backup of `count` files. Those from `other` on have another size, and all have another time.
+            let backups = [(150, 150), (150, 51), (150, 50), (49, 49), (99, 99), (201, 201), (201, 101)];
+            let list = |snapshot: &str| {
+                let number = snapshot.parse::<usize>()? - 1;
+                let (count, other) = backups[number];
+                let line = move |n| Node {
+                    path: format!("/{n}"),
+                    kind: "file".into(),
+                    size: if n < other { 1 } else { 2 + number as i64 },
+                    mode: 0,
+                    mtime: format!("2026-01-01T0{number}:00:00Z"),
+                    ctime: String::new(),
+                };
+                Ok(Box::new((0..count).map(move |n| Ok(line(n)))) as Nodes)
+            };
+            catch_up(path, &[1, 2, 3, 4, 5, 6, 7].map(|number| held(number, "a.m1")), list).unwrap();
+            let db = open(path).unwrap();
+            let of = |number| upheaval(&db, number, "a.m1").unwrap();
+            assert_eq!([1, 2, 5, 6, 7].map(of), [const { None }; 5]);
+            assert_eq!(of(3).unwrap(), "100 of the 150 files of a.m1 are gone or different");
+            assert_eq!(of(4).unwrap(), "101 of the 150 files of a.m1 are gone or different");
         });
     }
 
