@@ -1,7 +1,8 @@
 //! The commands that work with backups.
 
 use crate::{
-    config::{Config, private_dir},
+    config::{Config, FILES, private_dir},
+    database::Database,
     link::{Confirmed, Link, Socket},
     restic::{Space, Stop, command, space, spawn, wait},
 };
@@ -15,12 +16,15 @@ use std::{
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+};
 
 /// Restic made the backup, but could not read some of the files.
 const INCOMPLETE: i32 = 3;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Summary {
     snapshot_id: String,
     files_new: u64,
@@ -28,6 +32,36 @@ struct Summary {
     data_added_packed: u64,
     total_bytes_processed: u64,
     total_duration: f64,
+}
+
+impl Summary {
+    /// Adds another part of the same backup and returns its snapshot.
+    fn add(&mut self, part: Option<Self>) -> Result<String> {
+        let part = part.context("restic did not say which backup it made")?;
+        self.files_new += part.files_new;
+        self.files_changed += part.files_changed;
+        self.data_added_packed += part.data_added_packed;
+        self.total_bytes_processed += part.total_bytes_processed;
+        self.total_duration += part.total_duration;
+        Ok(part.snapshot_id)
+    }
+}
+
+/// Runs a restic backup. Returns its exit code and what it did.
+async fn run(command: &mut Command, stop: &mut Stop) -> Result<(Option<i32>, Option<Summary>)> {
+    let mut child = spawn(command.stdout(Stdio::piped()))?;
+    let output = child.stdout.take().context("no output from restic")?;
+    let reader = tokio::spawn(async move {
+        let (mut lines, mut summary) = (BufReader::new(output).lines(), None);
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            if message["message_type"] == "summary" {
+                summary = serde_json::from_value(message).ok();
+            }
+        }
+        summary
+    });
+    Ok((wait(&mut child, stop).await?.code(), reader.await?))
 }
 
 /// One command at a time per app. The system drops this lock when the process ends, whatever the reason.
@@ -62,41 +96,38 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
     let number = link.begin(name, last.numbers.clone()).await?;
 
     let (socket, mut stop) = (Socket::open(link.clone(), &config.state)?, Stop::listen()?);
-    let mut command = command(config, app, &socket, name)?;
-    command.args(["backup", "--json", "--host", &config.machine]).args(space.options());
     if space == Space::Tight {
         warn("respaldo: the disk is almost full, so this backup uses less temporary space and takes longer");
-        command.args(["--read-concurrency", "1"]);
     }
-    if let Some(label) = label {
-        command.args(["--tag", label]);
-    }
-    command.args(app.exclude.iter().map(|e| format!("--exclude={e}"))).arg("--").args(&app.paths);
-
-    let mut child = spawn(command.stdout(Stdio::piped()))?;
-    let output = child.stdout.take().context("no output from restic")?;
-    let reader = tokio::spawn(async move {
-        let (mut lines, mut summary) = (BufReader::new(output).lines(), None);
-        while let Ok(Some(line)) = lines.next_line().await {
-            let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-            if message["message_type"] == "summary" {
-                summary = serde_json::from_value::<Summary>(message).ok();
-            }
-        }
-        summary
-    });
-    let status = wait(&mut child, &mut stop).await?;
-    let summary = reader.await?;
-    let code = status.code();
-    ensure!(matches!(code, Some(0 | INCOMPLETE)), "the backup of {name} failed ({status})");
-    let summary = summary.context("restic did not say which backup it made")?;
-    let warnings = code == Some(INCOMPLETE);
-    let finish = Finish {
-        number,
-        parts: BTreeMap::from([("files".into(), summary.snapshot_id)]),
-        label: label.map(String::from),
-        warnings,
+    let start = || -> Result<Command> {
+        let mut command = command(config, app, &socket, name)?;
+        command.args(["backup", "--json", "--host", &config.machine]).args(space.options());
+        command.args(label.map(|label| format!("--tag={label}")));
+        Ok(command)
     };
+    let (mut parts, mut total, mut warnings) = (BTreeMap::new(), Summary::default(), false);
+    // Databases first, so that every file they name was already there when the files are read.
+    for (part, database) in &app.databases {
+        let mut command = start()?;
+        command.args(["--stdin-filename", &database.file_name(part), "--stdin-from-command", "--"]);
+        database.dump(&mut command)?;
+        let (code, summary) = run(&mut command, &mut stop).await?;
+        ensure!(code == Some(0), "the backup of the database {part} failed");
+        parts.insert(part.clone(), total.add(summary)?);
+    }
+    if !app.paths.is_empty() {
+        let mut command = start()?;
+        if space == Space::Tight {
+            command.args(["--read-concurrency", "1"]);
+        }
+        let excludes = app.exclude.iter().cloned().chain(app.databases.values().flat_map(Database::excludes));
+        command.args(excludes.map(|e| format!("--exclude={e}"))).arg("--").args(&app.paths);
+        let (code, summary) = run(&mut command, &mut stop).await?;
+        warnings = code == Some(INCOMPLETE);
+        ensure!(code == Some(0) || warnings, "the backup of the files of {name} failed");
+        parts.insert(FILES.into(), total.add(summary)?);
+    }
+    let finish = Finish { number, parts, label: label.map(String::from), warnings };
     // Written down before the server confirms it, so that a lost answer does not look like a copied key.
     last.save([&last.numbers[..], &[number]].concat());
     let Confirmed { notice } = tokio::select! {
@@ -110,22 +141,22 @@ pub async fn now(config: &Config, name: &str, label: Option<&str>, json: bool) -
             "backup": number,
             "warnings": warnings,
             "notice": notice,
-            "files_new": summary.files_new,
-            "files_changed": summary.files_changed,
-            "bytes_sent": summary.data_added_packed,
-            "bytes_total": summary.total_bytes_processed,
-            "seconds": summary.total_duration,
+            "files_new": total.files_new,
+            "files_changed": total.files_changed,
+            "bytes_sent": total.data_added_packed,
+            "bytes_total": total.total_bytes_processed,
+            "seconds": total.total_duration,
         });
         say(result);
     } else {
         say(format!(
             "{name}: {} in {:.0} s. {} new, {} changed, {} sent of {}. Backup {number}",
             if warnings { "done, but some files could not be read," } else { "done" },
-            summary.total_duration,
-            summary.files_new,
-            summary.files_changed,
-            size(summary.data_added_packed),
-            size(summary.total_bytes_processed),
+            total.total_duration,
+            total.files_new,
+            total.files_changed,
+            size(total.data_added_packed),
+            size(total.total_bytes_processed),
         ));
     }
     if let Some(notice) = notice {
@@ -254,7 +285,7 @@ pub async fn restore(
     if !unverified {
         verify(config, name, backup).context("nothing was restored. To restore it anyway, add --unverified")?;
     }
-    let snapshot = details(backup)?.parts.remove("files").context("this backup has no files")?;
+    let parts = details(backup)?.parts;
     let target = std::path::absolute(target)?;
     if target.exists() {
         let mut entries = target.read_dir().with_context(|| format!("cannot open {}", target.display()))?;
@@ -263,10 +294,15 @@ pub async fn restore(
         private_dir(&target)?; // a backup can hold passwords
     }
     let (socket, mut stop) = (Socket::open(link, &config.state)?, Stop::listen()?);
-    let mut command = command(config, app, &socket, name)?;
-    command.args(["restore", "--no-lock"]).args(space(config)?.options()).arg("--target").arg(&target);
-    command.args(only.iter().map(|o| format!("--include={o}"))).arg("--").arg(snapshot);
-    ensure!(wait(&mut spawn(&mut command)?, &mut stop).await?.success(), "the restore did not finish");
+    let space = space(config)?;
+    for (part, snapshot) in parts {
+        // The files get their old paths below the target, and the databases a folder of their own.
+        let target = if part == FILES { target.clone() } else { target.join("respaldo-databases") };
+        let mut command = command(config, app, &socket, name)?;
+        command.args(["restore", "--no-lock"]).args(space.options()).arg("--target").arg(target);
+        command.args(only.iter().map(|o| format!("--include={o}"))).arg("--").arg(snapshot);
+        ensure!(wait(&mut spawn(&mut command)?, &mut stop).await?.success(), "the restore did not finish");
+    }
     say(format!("Restored backup {} of {} into {}", backup.number, local_time(backup.time_ms), target.display()));
     Ok(ExitCode::SUCCESS)
 }

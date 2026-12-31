@@ -1,5 +1,6 @@
 //! The configuration of a machine, and the files that hold its secrets.
 
+use crate::database::Database;
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
@@ -13,6 +14,9 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+
+/// The name of the part of a backup that holds the `paths`. The other parts are databases.
+pub const FILES: &str = "files";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +37,10 @@ struct File {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct App {
+    #[serde(default)]
     pub paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub databases: BTreeMap<String, Database>,
     #[serde(default)]
     pub exclude: Vec<String>,
     /// Encrypts the backups. Without it they cannot be read, so keep a copy somewhere else.
@@ -136,9 +143,20 @@ pub fn load(path: &Path) -> Result<Config> {
     let mut apps = file.apps;
     for (name, app) in &mut apps {
         ensure!(valid_name(name), "{name:?} is not a valid app name: use a-z, 0-9 and dashes");
-        ensure!(!app.paths.is_empty(), "{name}: `paths` is empty");
+        ensure!(!app.paths.is_empty() || !app.databases.is_empty(), "{name}: there are no `paths` and no databases");
         for path in &app.paths {
             ensure!(path.is_absolute(), "{name}: {} has to be a full path", path.display());
+        }
+        for (database, settings) in &mut app.databases {
+            let free = database != FILES && valid_name(database);
+            ensure!(free, "{name}: {database:?} is not a valid name for a database: use a-z, 0-9 and dashes");
+            if let Some(file) = settings.secret() {
+                *file = folder.join(&*file);
+                check_private(file)?;
+            }
+            if let Database::Sqlite { path } = settings {
+                ensure!(path.is_absolute(), "{name}: {} has to be a full path", path.display());
+            }
         }
         app.password_file = folder.join(&app.password_file);
         check_private(&app.password_file)?;
