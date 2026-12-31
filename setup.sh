@@ -32,7 +32,7 @@ copy=
 if [ $# -gt 1 ]; then
     [ "$2" = --recover ] && copy=${3:?say the address of the off-site copy after --recover}
     [ -n "$copy" ] || fail "unknown: $2"
-    : "${RESPALDO_RECOVERY_PASSWORD:?set it to the password in the recovery kit}"
+    [ -n "${RESPALDO_RECOVERY_PASSWORD-}" ] || fail "RESPALDO_RECOVERY_PASSWORD is empty. The recovery kit says what it is"
 fi
 docker compose version >/dev/null 2>&1 || fail "this needs Docker with Compose: https://docs.docker.com/engine/install/"
 
