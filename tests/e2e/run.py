@@ -4,12 +4,12 @@
 Root is only needed to prepare the test: a small disk, a memory limit and a separate user. Respaldo
 itself always runs as that user. Every scenario ends with an official `restic check --read-data`.
 """
-import fcntl, hashlib, http.client, json, os, random, re, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
+import fcntl, glob, hashlib, http.client, json, os, random, re, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.environ.get('RESPALDO_BIN', ROOT + '/target/x86_64-unknown-linux-musl/release')
 MB = 1 << 20
-USER = 1500
+USER = 65534  # nobody: PostgreSQL only runs for a user that has a name
 
 
 class Bench:
@@ -55,7 +55,7 @@ class Bench:
             if group:
                 group.enter()
             os.setgroups([]), os.setgid(USER), os.setuid(USER)
-        env = {'PATH': '/usr/bin:/bin', 'HOME': self.home}
+        env = {'PATH': self.bin + ':/usr/bin:/bin', 'HOME': self.home}
         return subprocess.Popen(args, preexec_fn=become, cwd=self.home, env=env, text=True, **options)
 
     def agent(self, *args, machine='m1', **options):
@@ -65,7 +65,7 @@ class Bench:
         p = self.agent(*args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
         p.out, p.err = p.communicate()
         if code is not None and p.returncode != code:
-            raise SystemExit(f'[{self.name}] FAIL {args}: exit code {p.returncode}\n{p.out[-1500:]}{p.err[-1500:]}')
+            raise SystemExit(f'[{self.name}] FAIL {args}: exit code {p.returncode}\n{p.out[-1500:]}{p.err[:1500]}')
         return p
 
     def setup(self, apps=(('m1', 'site'), ('m2', 'shop')), exclude=(), init=True, **options):
@@ -639,6 +639,166 @@ def copied_key(b):
     b.check(alarm() == '', 'until the owner says that all is well')
 
 
+class Databases:
+    """A MySQL or MariaDB server and a PostgreSQL server, both of the test user."""
+
+    def __init__(self, b):
+        self.b, self.servers = b, []
+        self.mysql_socket, self.postgres_port = b.home + '/mysql.sock', b.port + 1000
+        # Ubuntu lets the installed mysqld use only its own folders. That does not apply to a copy.
+        mysqld = shutil.copy(shutil.which('mysqld', path='/usr/sbin:/usr/bin'), b.bin + '/test-mysqld')
+        folder = ['--no-defaults', '--basedir=/usr', f'--datadir={b.home}/mysql', '--secure-file-priv=']
+        if shutil.which('mariadb-install-db'):
+            self.do('mariadb-install-db', *folder, '--auth-root-authentication-method=normal', '--skip-test-db')
+        else:
+            self.do(mysqld, *folder, '--initialize-insecure')
+        self.start(mysqld, *folder, '--socket=' + self.mysql_socket, '--skip-networking')
+        self.start_until(lambda: self.mysql('SELECT 1'))
+        programs = sorted(glob.glob('/usr/lib/postgresql/*/bin'))[-1]
+        write(b.home + '/pg-password', 'secret-admin')
+        self.do(programs + '/initdb', '-D', b.home + '/postgres', '--auth=scram-sha-256', '--username=root', '--encoding=UTF8', '--locale=C', f'--pwfile={b.home}/pg-password')
+        self.start(programs + '/postgres', '-D', b.home + '/postgres', '-k', b.home, '-h', '127.0.0.1', '-p', str(self.postgres_port))
+        self.start_until(lambda: self.postgres('SELECT 1'))
+
+    def do(self, *args, text=None):
+        p = self.b.spawn(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        out = p.communicate(text)[0]
+        assert p.returncode == 0, out[-2000:]
+        return out
+
+    def start(self, *args):
+        self.servers.append(self.b.spawn(args, stdout=open(self.b.dir + '/databases.log', 'a'), stderr=subprocess.STDOUT))
+
+    def start_until(self, ready):
+        limit = time.time() + 60
+        while True:
+            try:
+                return ready()
+            except AssertionError:
+                assert time.time() < limit and self.servers[-1].poll() is None, open(self.b.dir + '/databases.log').read()[-2000:]
+                time.sleep(.2)
+
+    def mysql(self, text, database='mysql'):
+        return self.do('mysql', '--no-defaults', '--socket=' + self.mysql_socket, '--user=root', '--default-character-set=utf8mb4', '--batch', '--skip-column-names', database, text=text)
+
+    def postgres(self, text, database='postgres'):
+        address = f'host=127.0.0.1 port={self.postgres_port} user=root password=secret-admin dbname={database}'
+        return self.do('psql', address, '--quiet', '--no-align', '--tuples-only', '--set=ON_ERROR_STOP=1', text=text)
+
+    def stop(self):
+        for server in self.servers:
+            server.kill(), server.wait()
+
+
+def databases(b):
+    """MySQL, PostgreSQL and SQLite, while they are in use."""
+    os.makedirs(b.home + '/data'), write(b.home + '/data/f.txt', 'files'), b.setup(init=False)
+    d = Databases(b)
+    try:
+        use_databases(b, d)
+    finally:
+        d.stop()
+
+
+def use_databases(b, d):
+    folder, live, back = b.home + '/m1/', b.home + '/data/live.sqlite', b.home + '/back'
+    d.mysql("""CREATE DATABASE shop; CREATE USER me@localhost IDENTIFIED BY 'secret-mysql'; GRANT ALL ON shop.* TO me@localhost; CREATE DATABASE copy;
+        USE shop; CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(99) CHARACTER SET utf8mb4, data LONGBLOB) ENGINE=InnoDB;
+        INSERT INTO t VALUES (1, 'ăîșț 🎁', x'00ff27220a5c');
+        CREATE DEFINER = me@localhost PROCEDURE p() SELECT 1; CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM t WHERE id = 0;""")
+    for n in range(8):
+        d.mysql(f'INSERT INTO t SELECT id + {1 << n}, name, REPEAT(MD5(id), 3000) FROM t;', 'shop')
+    d.postgres("""CREATE ROLE me LOGIN PASSWORD 'secret-postgres'; CREATE DATABASE shop OWNER me; CREATE DATABASE copy;""")
+    d.postgres("""SET ROLE me; CREATE TABLE t AS SELECT n AS id, 'ăîșț 🎁' AS name, repeat(md5(n::text), 1000) AS data FROM generate_series(1, 300) n;""", 'shop')
+    for name, text in (('mysql.cnf', f'[client]\nuser=me\npassword=secret-mysql\nsocket={d.mysql_socket}\n'), ('pgpass', '*:*:*:me:secret-postgres\n')):
+        write(folder + name, text), os.chown(folder + name, USER, USER), os.chmod(folder + name, 0o600)
+    connect = lambda path=live: sqlite3.connect(path, timeout=30, isolation_level=None)
+    c = connect()
+    c.executescript("PRAGMA journal_mode = wal; CREATE TABLE pair (a, b); INSERT INTO pair VALUES (0, 0); CREATE TABLE t (id INTEGER PRIMARY KEY, data);")
+    c.executemany('INSERT INTO t VALUES (?, ?)', ((n, os.urandom(4000)) for n in range(5000)))
+    for end in ('', '-wal', '-shm'):
+        os.chown(live + end, USER, USER)
+    text = open(folder + 'config.toml').read()
+    settings = f"""
+[apps.site.databases.main]
+type = "mysql"
+database = "shop"
+options_file = "mysql.cnf"
+[apps.site.databases.stats]
+type = "postgres"
+database = "shop"
+host = "127.0.0.1"
+port = {d.postgres_port}
+user = "me"
+password_file = "pgpass"
+[apps.site.databases.live]
+type = "sqlite"
+path = "{live}"
+"""
+    write(folder + 'config.toml', text + settings), b.run('init', 'site')
+
+    stop, seen = threading.Event(), set()
+
+    def write_all_the_time():
+        c, n = connect(), 0
+        while not stop.is_set():
+            n += 1
+            c.executescript(f'BEGIN; UPDATE pair SET a = {n}; UPDATE t SET data = randomblob(4000) WHERE id = {n % 5000}; DELETE FROM t WHERE id = 5000 - {n}; UPDATE pair SET b = {n}; COMMIT;')
+
+    def watch_processes():
+        while not stop.is_set():
+            for path in glob.glob('/proc/[0-9]*/cmdline'):
+                try:
+                    seen.add(open(path).read())
+                except OSError:
+                    pass
+
+    threads = [threading.Thread(target=f) for f in (write_all_the_time, watch_processes)]
+    [t.start() for t in threads]
+    b.run('now', 'site')
+    stop.set(), [t.join() for t in threads]
+    lines = '\n'.join(x for x in seen if b.home in x or 'dump' in x)
+    b.check(all(x in lines for x in ('--defaults-file', 'pg_dump', 'dump-sqlite')) and 'secret' not in lines, 'other users of the machine see the dumps, but no password')
+    b.check(not [f for f in os.listdir(folder + 'state/tmp')], 'there is no temporary file')
+
+    b.run('restore', 'site', '--target', back)
+    dumps = back + '/respaldo-databases/'
+    b.check(sorted(os.listdir(dumps)) == ['live.sqlite', 'main.sql', 'stats.sql'], 'every database is in the backup')
+    d.mysql(open(dumps + 'main.sql').read(), 'copy')
+    both = [d.mysql("SELECT COUNT(*), SUM(CRC32(CONCAT(id, name, HEX(data)))) FROM t; SHOW TRIGGERS; SELECT ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE(); SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE();", x) for x in ('shop', 'copy')]
+    b.check(both[0] == both[1] and both[0].split()[0] == '256' and both[0].split()[-2:] == ['p', 'e'], 'MySQL comes back into a new database')
+    d.postgres(open(dumps + 'stats.sql').read(), 'copy')
+    both = [d.postgres("SELECT count(*), md5(string_agg(t::text, '' ORDER BY id)) FROM t", x) for x in ('shop', 'copy')]
+    b.check(both[0] == both[1] and both[0].startswith('300|'), 'PostgreSQL too')
+    c = connect(dumps + 'live.sqlite')
+    ok, (a, z) = c.execute('PRAGMA integrity_check').fetchone()[0], c.execute('SELECT * FROM pair').fetchone()
+    b.check(ok == 'ok' and a == z > 0, f'SQLite is as it was at one moment, during {a} changes')
+    b.check(sorted(os.listdir(back + b.home + '/data')) == ['f.txt'], 'the files of a database in use are not in the backup a second time')
+
+    def fails(what, says):
+        r = b.run('now', 'site', code=1)
+        b.check(says in r.err and 'secret' not in r.err + r.out and len(b.backups()) == 1, what)
+
+    write(b.bin + '/mysqldump', '#!/bin/sh\necho "CREATE TABLE half"\nexit 2\n'), os.chmod(b.bin + '/mysqldump', 0o755)
+    fails('a dump that stops halfway is not a backup', 'the backup of the database main failed')
+    os.remove(b.bin + '/mysqldump')
+    write(folder + 'pgpass', '*:*:*:me:wrong\n')
+    fails('nor is a refused password', 'the backup of the database stats failed')
+    write(folder + 'pgpass', '*:*:*:me:secret-postgres\n')
+    os.rename(live, live + '.gone')
+    fails('nor is a missing database', 'the backup of the database live failed')
+    os.rename(live + '.gone', live)
+    b.run('now', 'site')
+    b.check(len(b.backups()) == 2, 'and the next backup works again')
+    os.chmod(folder + 'pgpass', 0o644)
+    b.check('chmod 600' in b.run('now', 'site', code=1).err, 'a password that others can read is refused')
+
+    shop = open(b.home + '/m2/config.toml').read()
+    write(b.home + '/m2/config.toml', re.sub('paths = .*', '', shop) + f'[apps.shop.databases.live]\ntype = "sqlite"\npath = "{live}"\n')
+    b.run('init', 'shop', machine='m2'), b.run('now', 'shop', machine='m2'), b.run('restore', 'shop', '--target', b.home + '/back2', machine='m2')
+    b.check(os.listdir(b.home + '/back2') == ['respaldo-databases'], 'an app can also be only databases')
+
+
 def full_disk(b):
     """Almost no free space, 1 GB of memory, no root."""
     data = 1500
@@ -779,7 +939,7 @@ def rules(b):
     b.run('now', 'site', machine='m2', code=3)
 
 
-SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, copied_key, retention, space, full_disk, full_server, slow_connection, restore, rules)}
+SCENARIOS = {f.__name__.replace('_', '-'): f for f in (attack, killed, stopped, server_dies, confirmed, signed, copied_key, retention, space, databases, full_disk, full_server, slow_connection, restore, rules)}
 
 
 def main():

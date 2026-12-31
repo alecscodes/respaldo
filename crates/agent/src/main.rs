@@ -2,6 +2,7 @@
 
 mod backup;
 mod config;
+mod database;
 mod link;
 mod restic;
 mod terms;
@@ -71,6 +72,9 @@ enum Command {
         #[arg(long)]
         unverified: bool,
     },
+    /// Print an SQLite database. Restic runs this during a backup
+    #[command(name = database::DUMP_SQLITE, hide = true)]
+    DumpSqlite { path: PathBuf },
 }
 
 /// Exit codes are part of the interface: 0 done, 1 failed, 3 done but some files could not be read.
@@ -91,6 +95,9 @@ async fn run(args: Args) -> Result<ExitCode> {
     if let Command::Terms { accept } = args.command {
         return terms::show(&path, accept);
     }
+    if let Command::DumpSqlite { path } = &args.command {
+        return database::dump_sqlite(path, std::io::stdout().lock()).map(|()| ExitCode::SUCCESS);
+    }
     terms::require(&path)?;
     if let Command::Keygen = args.command {
         println!("{}", config::keygen(&path)?);
@@ -98,7 +105,7 @@ async fn run(args: Args) -> Result<ExitCode> {
     }
     let config = config::load(&path)?;
     match args.command {
-        Command::Terms { .. } | Command::Keygen => unreachable!("handled above"),
+        Command::Terms { .. } | Command::Keygen | Command::DumpSqlite { .. } => unreachable!("handled above"),
         Command::Init { app } => backup::init(&config, &app).await,
         Command::Now { app, label } => backup::now(&config, &app, label.as_deref(), args.json).await,
         Command::List { app } => backup::list(&config, &app, args.json).await,

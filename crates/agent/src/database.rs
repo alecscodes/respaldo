@@ -1,0 +1,136 @@
+//! Databases go straight from their own dump program into restic: no temporary file, and no password
+//! on a command line, which other users of the machine can see.
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags};
+use serde::Deserialize;
+use std::{
+    ffi::OsString,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::process::Command;
+
+/// The name of the hidden command that prints an SQLite database.
+pub const DUMP_SQLITE: &str = "dump-sqlite";
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Database {
+    /// MySQL and MariaDB.
+    Mysql {
+        database: String,
+        /// With the user and the password. Without it, the programs look in `~/.my.cnf`.
+        options_file: Option<PathBuf>,
+    },
+    Postgres {
+        database: String,
+        host: Option<String>,
+        port: Option<u16>,
+        user: Option<String>,
+        /// In the format of `~/.pgpass`, which is used without it.
+        password_file: Option<PathBuf>,
+    },
+    Sqlite {
+        path: PathBuf,
+    },
+}
+
+impl Database {
+    pub fn secret(&mut self) -> Option<&mut PathBuf> {
+        match self {
+            Self::Mysql { options_file, .. } => options_file.as_mut(),
+            Self::Postgres { password_file, .. } => password_file.as_mut(),
+            Self::Sqlite { .. } => None,
+        }
+    }
+
+    /// The name of its file in a backup.
+    pub fn file_name(&self, name: &str) -> String {
+        format!("{name}.{}", if matches!(self, Self::Sqlite { .. }) { "sqlite" } else { "sql" })
+    }
+
+    /// Adds the program that restic runs. If it fails, restic makes no snapshot.
+    pub fn dump(&self, command: &mut Command) -> Result<()> {
+        match self {
+            Self::Mysql { database, options_file } => {
+                command.arg(find("mysqldump").or_else(|_| find("mariadb-dump"))?);
+                if let Some(file) = options_file {
+                    command.arg(option("--defaults-file", file)); // has to be the first one
+                }
+                // One transaction, so that the site can go on writing. No tablespaces, because they need an
+                // administrator.
+                command
+                    .args(["--single-transaction", "--quick", "--no-tablespaces", "--hex-blob"])
+                    .args(["--default-character-set=utf8mb4", "--routines", "--events", "--triggers"])
+                    .args(["--", database]);
+            }
+            Self::Postgres { database, host, port, user, password_file } => {
+                command.arg(find("pg_dump")?).arg("--no-password").arg(option("--dbname", database));
+                command.args(host.iter().map(|host| option("--host", host)));
+                command.args(port.iter().map(|port| option("--port", port.to_string())));
+                command.args(user.iter().map(|user| option("--username", user)));
+                if let Some(file) = password_file {
+                    command.env("PGPASSFILE", file);
+                }
+            }
+            Self::Sqlite { path } => {
+                command.arg(std::env::current_exe()?).args([DUMP_SQLITE, "--"]).arg(path);
+            }
+        }
+        Ok(())
+    }
+
+    /// Patterns for the files of this database, because a copy made while the site writes can be damaged.
+    pub fn excludes(&self) -> Vec<String> {
+        let Self::Sqlite { path } = self else { return vec![] };
+        let path = path.to_string_lossy().replace('\\', "\\\\");
+        let path = ['*', '?', '['].iter().fold(path, |path, special| path.replace(*special, &format!("\\{special}")));
+        ["", "-wal", "-shm", "-journal"].iter().map(|end| format!("{path}{end}")).collect()
+    }
+}
+
+fn option(name: &str, value: impl AsRef<std::ffi::OsStr>) -> OsString {
+    let mut option = OsString::from(format!("{name}="));
+    option.push(value);
+    option
+}
+
+/// With its full path, because restic would only say that the command failed.
+fn find(program: &str) -> Result<PathBuf> {
+    let folders = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&folders)
+        .map(|folder| folder.join(program))
+        .find(|path| path.is_file())
+        .with_context(|| format!("{program} is not installed, or not in PATH"))
+}
+
+/// Writes a database page by page, as it was at one moment, while other programs go on using it.
+pub fn dump_sqlite(path: &Path, output: impl Write) -> Result<()> {
+    let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    database.busy_timeout(Duration::from_secs(60))?;
+    let mut output = BufWriter::new(output);
+    // One statement is one read transaction, so all pages are of the same moment.
+    let mut pages = database.prepare("SELECT data FROM sqlite_dbpage ORDER BY pgno")?;
+    let (mut rows, mut count) = (pages.query([])?, 0);
+    while let Some(row) = rows.next().with_context(|| format!("cannot read {}", path.display()))? {
+        output.write_all(row.get_ref(0)?.as_blob()?)?;
+        count += 1;
+    }
+    ensure!(count > 0, "{} is empty", path.display());
+    Ok(output.flush()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restic_patterns_match_only_the_files_of_the_database() {
+        let database = Database::Sqlite { path: "/a/b[1]*?\\.db".into() };
+        assert_eq!(database.excludes()[0], r"/a/b\[1]\*\?\\.db");
+        assert_eq!(database.excludes()[1], r"/a/b\[1]\*\?\\.db-wal");
+    }
+}
