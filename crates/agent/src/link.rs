@@ -183,6 +183,12 @@ impl Link {
         let (_, answer) = self.ask(Method::GET, &format!("/{app}/backups"), String::new()).await?;
         serde_json::from_slice(&answer).context("the server sent a damaged list")
     }
+
+    /// The same, for commands that should not wait 20 minutes for a server that is down.
+    pub async fn backups_soon(&self, app: &str) -> Result<Vec<Backup>> {
+        let answer = timeout(Duration::from_secs(20), self.backups(app)).await;
+        answer.unwrap_or_else(|_| bail!("the server does not answer"))
+    }
 }
 
 /// Restic talks to this socket. It never sees the key or the address of the server.
