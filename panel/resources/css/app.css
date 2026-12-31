@@ -1,0 +1,102 @@
+@import 'tailwindcss';
+
+@font-face {
+    font-family: Archivo;
+    font-display: swap;
+    font-weight: 100 900;
+    font-stretch: 62% 125%;
+    src: url('../fonts/archivo-latin-wdth-normal.woff2') format('woff2-variations');
+}
+
+/* Only for letters that the first file does not have. */
+@font-face {
+    font-family: Archivo;
+    font-display: swap;
+    font-weight: 100 900;
+    font-stretch: 62% 125%;
+    src: url('../fonts/archivo-latin-ext-wdth-normal.woff2') format('woff2-variations');
+    unicode-range: U+0100-02FF, U+1E00-1EFF;
+}
+
+/* A block of solid colour has `scheme-light`, so that everything inside is dark on it in both themes. */
+@theme {
+    --font-sans: Archivo, system-ui, sans-serif;
+    --radius-*: initial;
+    --radius: 8px;
+    --radius-big: 16px;
+    --breakpoint-lg: 1000px;
+
+    --color-*: initial;
+    --color-page: light-dark(#fff, #17131f);
+    --color-ink: light-dark(#17131f, #fff);
+    --color-muted: light-dark(#5f5a6b, #b5aec6);
+    --color-soft: light-dark(#f1eef7, #292236);
+    --color-alert: light-dark(#c81616, #ff8c8c);
+    --color-shade: light-dark(#17131f66, #0009);
+    --color-night: #17131f;
+    --color-white: #fff;
+    --color-orange: #ff6a2b;
+    --color-lilac: #c8b5ff;
+    --color-yellow: #ffe04a;
+    --color-mint: #8fe0c0;
+    --color-pink: #ffb3cf;
+    --color-blue: #7fb8ff;
+    --color-sand: #ece3d2;
+}
+
+@utility outline-block {
+    border: 2.5px solid var(--color-ink);
+    border-radius: var(--radius);
+}
+
+@utility heading {
+    font-weight: 800;
+    font-stretch: 125%;
+    letter-spacing: -0.02em;
+    line-height: 1.12;
+}
+
+@layer base {
+    /* A long name or address is cut or broken, and never makes the page wider than the phone. */
+    * {
+        min-width: 0;
+    }
+
+    :root {
+        color-scheme: light dark;
+    }
+
+    body {
+        background: var(--color-page);
+        color: var(--color-ink);
+        line-height: 1.45;
+    }
+
+    button:not(:disabled),
+    summary,
+    [type='checkbox'],
+    [type='radio'] {
+        cursor: pointer;
+    }
+
+    [type='checkbox'],
+    [type='radio'] {
+        flex: none;
+        width: 20px;
+        height: 20px;
+        accent-color: var(--color-orange);
+    }
+
+    :focus-visible {
+        outline: 3px solid var(--color-ink);
+        outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        * {
+            transition: none !important;
+            animation: none !important;
+            scroll-behavior: auto !important;
+        }
+    }
+}
