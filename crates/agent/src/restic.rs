@@ -214,7 +214,7 @@ mod tests {
         unpack(b"#!/bin/sh\nexit 0\n", &folder).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"#!/bin/sh\nexit 0\n");
         assert!(unpack(b"#!/bin/sh\nexit 1\n", &folder).unwrap_err().to_string().contains("does not work"));
-        assert!(unpack(b"#!/missing", &folder).unwrap_err().to_string().contains("no program can run"));
+        assert!(unpack(b"#!/missing\n", &folder).unwrap_err().to_string().contains("no program can run"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
