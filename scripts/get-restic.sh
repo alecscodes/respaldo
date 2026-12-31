@@ -1,10 +1,10 @@
 #!/bin/sh
-# Unpacks the official restic for Linux on x86-64, or for the given platform, from a download that is checked against a
+# Unpacks the official restic for this computer, or for the given platform, from a download that is checked against a
 # pinned hash: .bin/restic, or for others such as linux_arm64 .bin/restic-linux_arm64.
 set -eu
 cd "$(dirname "$0")/.."
 version=0.19.1
-platform=${1:-linux_amd64}
+platform=${1:-$(uname -sm | tr 'A-Z ' 'a-z_' | sed 's/x86_64/amd64/; s/aarch64/arm64/')}
 case $platform in # of the .bz2
     linux_amd64) hash=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c ;;
     linux_arm64) hash=a5f64aaab53d51e311fa3829124c5b703f2d14cf187d8640b6be3b2b49376465 ;;

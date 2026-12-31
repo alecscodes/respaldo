@@ -1,0 +1,59 @@
+{
+	admin off
+	persist_config off
+	skip_install_trust
+	servers {
+		# A piece of a backup can need an hour on a slow line, but its beginning cannot.
+		timeouts {
+			read_header 30s
+		}
+		trusted_proxies static {$RESPALDO_PROXIES}
+		trusted_proxies_strict
+	}
+}
+
+(visitor) {
+	header_up X-Forwarded-For {client_ip}
+}
+
+# The vault knows nobody by a cookie, and does not have to see who is signed in to the panel.
+(vault) {
+	reverse_proxy vault:8900 {
+		import visitor
+		header_up -Cookie
+		flush_interval -1
+	}
+}
+
+{$RESPALDO_SITE} {
+	header Strict-Transport-Security max-age=31536000
+
+	# What a machine signs, and what the panel has allowed with a ticket, goes straight to the vault.
+	@machine header x-respaldo-signature *
+	handle @machine {
+		import vault
+	}
+	handle /-/* {
+		import vault
+	}
+
+	handle /install {
+		root /srv
+		templates {
+			mime text/plain
+		}
+		header Content-Type "text/plain; charset=utf-8"
+		file_server
+	}
+	handle /download/* {
+		root /srv
+		file_server
+	}
+
+	handle {
+		encode zstd gzip
+		reverse_proxy panel:8000 {
+			import visitor
+		}
+	}
+}

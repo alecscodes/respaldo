@@ -4,21 +4,35 @@ You need the address of the off-site copy and the recovery password. Both are in
 
 ## A new server
 
-Start the vault once with `--recover` and empty folders:
+Do not start the old server again, because both would use the same copy. Let its address lead to the new one, and follow the kit. For an S3 storage it says:
 
 ```bash
-RESPALDO_RECOVERY_PASSWORD=... AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... respaldo-vault --accept-terms --data /srv/respaldo --config /etc/respaldo/vault.json --panel-data /srv/respaldo-panel --recover s3:https://s3.example.com/bucket
+git clone https://github.com/alecscodes/respaldo.git && cd respaldo
 ```
 
-If the panel was in the copy, it finds its users and settings in that last folder when it [starts without a database](../panel/README.md#the-copy-of-the-panel). If you gave a region for S3, set `AWS_DEFAULT_REGION` too.
+```bash
+export RESPALDO_RECOVERY_PASSWORD=... AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+```
 
-For an SFTP server, put a private key that it knows beside the settings first, as `/etc/respaldo/offsite.key`.
+```bash
+./setup.sh https://backup.example.com --recover s3:https://s3.example.com/bucket
+```
 
-It gets the newest copy of everything, checks it, and stops. What the newest copy does not have, because the old disk had lost it, comes from an older one. If something is in no copy, all the rest still comes back, and the vault says at the end what is missing. If the recovery is interrupted, start it again with the same command: until it has ended, the vault does not start without `--recover`.
+- If you gave a region for S3, set `AWS_DEFAULT_REGION` too. B2 has `B2_ACCOUNT_ID` and `B2_ACCOUNT_KEY`.
+- For an SFTP server, put a private key that it knows into the folder `respaldo` first, as `offsite.key`.
+- If you built the old server yourself, put its `release.pem` there too. If that is lost, make a new one with `openssl genpkey -algorithm ed25519 -out release.pem`. The machines then go on with their backups, but take no updates from the new server until you install the program there again.
 
-Then start the vault as always. Do not start the old server again, because both would use the same copy. The machines go on by themselves when the new server has the old address: they know its key, which was in the copy. The numbers of new backups jump by 1000, so that none is used twice.
+It gets the newest copy of everything, checks it, and starts the server. What the newest copy does not have, because the old disk had lost it, comes from an older one. If something is in no copy, all the rest still comes back, and the last line of the recovery says that not everything is there. If the recovery is interrupted, start it again with the same command: until it has ended, the server does not start without `--recover`.
+
+The machines go on by themselves when the new server has the old address: they know its key, which was in the copy. The numbers of new backups jump by 1000, so that none is used twice. If the panel was in the copy, everybody signs in as before.
 
 A backup that was made in the last minutes before the loss may not be in the copy. The next backup of each machine sends what is missing.
+
+Without Docker, start the vault once with `--recover <address>`, empty folders and the same variables, and then as always. The private key for SFTP is the file `offsite.key` beside `vault.json`:
+
+```bash
+respaldo-vault --accept-terms --data /srv/respaldo --config /etc/respaldo/vault.json --panel-data /srv/respaldo-panel --recover s3:https://s3.example.com/bucket
+```
 
 ## Without Respaldo
 

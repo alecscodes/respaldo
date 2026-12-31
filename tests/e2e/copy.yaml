@@ -1,0 +1,4 @@
+# A folder for the off-site copy, for server.sh.
+services:
+  vault:
+    volumes: ["${RESPALDO_TEST_COPY}:/copy"]

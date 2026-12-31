@@ -114,6 +114,10 @@ Somebody who controls the whole server also has the keys of the other place and 
 
 **Many changes at once stop the cleaning.** Somebody who gets into a machine cannot delete backups, but could wait until retention replaces the good ones with encrypted files. When a backup has lost at least 100 files and half of all there were, or they have another size, the vault keeps everything until the owner has looked at it.
 
+**One image, four services.** The vault, the panel, its search for problems and the web server are the same image with other commands, so that they always fit together. None of them runs as root or can change its own files, and none has a right that Docker gives by default. The panel cannot reach the folder of the backups, only the socket. The web server, Caddy, is the only one with open ports. It gets the certificate, sends what machines sign and what tickets allow to the vault, and everything else to the panel.
+
+**The program believes the certificates of its machine too.** Besides the usual public authorities, it takes those that the administrator of the machine has added, so a server in a private network can have its own.
+
 **One repository per app.** Isolation, clear limits and clean deletion. The price: identical files in two apps are stored twice.
 
 **The panel is separate from the vault.** The panel uses [Laravel for Rust](https://laravel.com/rust), which brings accounts, two-factor sign-in, queues and schedules, but is still in beta. The vault is plain axum. A problem in the panel cannot touch the backups, and the vault enforces the trash even if the panel is broken into.
