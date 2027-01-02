@@ -17,7 +17,7 @@ x-panel: &panel
     APP_URL: ${RESPALDO_URL:?Set RESPALDO_URL in .env, such as https://backup.example.com}
     RESPALDO_VAULT_SOCKET: /run/respaldo/panel.sock
     RESPALDO_COPY_FOLDER: /panel-copy
-    RESPALDO_TRUSTED_PROXIES: ${RESPALDO_NETWORK:-172.31.89}.200
+    RESPALDO_TRUSTED_PROXIES: ${RESPALDO_NETWORK:-10.213.89}.200
     RESPALDO_ALLOW_INTERNAL_WEBHOOKS: ${RESPALDO_ALLOW_INTERNAL_WEBHOOKS:-false}
   volumes:
     - panel:/panel
@@ -37,6 +37,7 @@ services:
       - --panel=/run/respaldo/panel.sock
       - --panel-data=/panel-copy
       - --listen=0.0.0.0:8900
+    healthcheck: { test: [CMD, nc, -z, 127.0.0.1, "8900"], interval: 2s, retries: 30 }
     environment:
       # Set by setup.sh when you agree to LICENSE and DISCLAIMER.md.
       RESPALDO_ACCEPT_TERMS: ${RESPALDO_ACCEPT_TERMS:-no}
@@ -79,7 +80,7 @@ services:
     volumes:
       - certificates:/certificates
     networks:
-      inside: { ipv4_address: "${RESPALDO_NETWORK:-172.31.89}.200" }
+      inside: { ipv4_address: "${RESPALDO_NETWORK:-10.213.89}.200" }
       door:
     depends_on: { panel: { condition: service_healthy } }
 
@@ -87,7 +88,7 @@ networks:
   # Between the services. The panel believes the web service, which always ends in .200, who the visitor is.
   inside:
     internal: true
-    ipam: { config: [{ subnet: "${RESPALDO_NETWORK:-172.31.89}.0/24", ip_range: "${RESPALDO_NETWORK:-172.31.89}.0/25" }] }
+    ipam: { config: [{ subnet: "${RESPALDO_NETWORK:-10.213.89}.0/24", ip_range: "${RESPALDO_NETWORK:-10.213.89}.0/25" }] }
   outside:
   door:
 
@@ -100,5 +101,5 @@ volumes:
   certificates:
 
 secrets:
-  # Signs the programs for your machines when you build the image yourself. The server never sees it.
+  # Signs the programs for your machines when you build the image yourself. No image and no service gets it.
   release_key: { file: ./release.pem }

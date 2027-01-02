@@ -58,6 +58,8 @@ This build is only for trying: its release key is public. For your own machines,
 
 The [end-to-end tests](tests/e2e/run.py) show a complete setup: the configuration of a machine, the configuration of the vault, and every command. `respaldo --help` lists the commands.
 
+They also need `python3-cryptography` and `busybox-static`, and for the databases MySQL and PostgreSQL:
+
 ```bash
 sudo tests/e2e/run.py
 ```

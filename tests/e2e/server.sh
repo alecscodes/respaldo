@@ -43,7 +43,7 @@ echo RESPALDO_HTTP=127.0.0.1:18080 >.env
 python3 -m http.server --bind 127.0.0.1 18080 >/dev/null 2>&1 &
 until ss -Hltn "sport = :18080" | grep -q .; do sleep 0.1; done
 missing 'exit 127' "is not installed"
-missing 'case "$*" in *--help) echo --wait ;; *) echo "no daemon" >&2; exit 1 ;; esac' "does not answer: no daemon"
+missing 'case "$*" in *--help) echo --wait-timeout ;; *) echo "no daemon" >&2; exit 1 ;; esac' "does not answer: no daemon"
 kill $!
 rm .env
 ok "it says at once what is missing, and changes nothing"
@@ -62,7 +62,12 @@ ok "the server runs, and shows how to go on"
 if ./setup.sh https://localhost:8443; then exit 1; fi
 mv release.pem "$work/release.pem"
 if RESPALDO_RECOVERY_PASSWORD=x ./setup.sh https://localhost --recover /copy/respaldo; then exit 1; fi
-if ./setup.sh; then exit 1; fi
+# Also when there is an official image by now.
+# shellcheck disable=SC2016 # for the other shell
+printf '#!/bin/sh\ncase "$*" in "compose pull"*) ;; *) exec %s "$@" ;; esac\n' "$(command -v docker)" >"$work/fake/docker"
+if PATH="$work/fake:$PATH" ./setup.sh 2>"$work/key.txt"; then exit 1; fi
+grep "its key, release.pem, is gone" "$work/key.txt"
+grep -x RESPALDO_OFFICIAL=no .env
 [ ! -e release.pem ]
 mv "$work/release.pem" release.pem
 ok "it never goes on with a key that the machines do not know"

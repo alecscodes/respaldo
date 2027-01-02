@@ -18,6 +18,8 @@ export RESPALDO_RECOVERY_PASSWORD=... AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KE
 ./setup.sh https://backup.example.com --recover s3:https://s3.example.com/bucket
 ```
 
+The new server starts with the settings of a first installation. So write again what you had changed on the old one, before you run `setup.sh`: the lines of your own in `.env`, such as `RESPALDO_DATA`, and `compose.override.yaml`. If the copy is on another disk, the vault only sees it with that file, see [Install](install.md#the-off-site-copy). Keep a copy of both files with the recovery kit.
+
 - If you gave a region for S3, set `AWS_DEFAULT_REGION` too. B2 has `B2_ACCOUNT_ID` and `B2_ACCOUNT_KEY`.
 - For an SFTP server, put a private key that it knows into the folder `respaldo` first, as `offsite.key`.
 - If you built the old server yourself, put its `release.pem` there too. If that is lost, make a new one with `openssl genpkey -algorithm ed25519 -out release.pem`. The machines then go on with their backups, but take no updates from the new server until you install the program there again.

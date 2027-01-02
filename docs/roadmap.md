@@ -10,8 +10,8 @@
 | Files | File manager, search in all backups, download, manual upload | Works, tested |
 | Alarms | Telegram, ntfy and webhooks, missed, damaged and suspicious backups, weekly summary | Works, tested |
 | Installation | One command with Docker Compose, HTTPS, signed releases for Linux and macOS, recovery on a new server | Works, tested end to end |
-| 1.0 | Tests on real hosting with cPanel and on a Mac, hourly backups with a shorter history like Time Machine, a security review by somebody else | |
-| 1.1 | Windows, restore from the panel, SFTP and FTP for hosts that do not allow programs | |
+| 1.0 | Tests on a real server, on hosting with cPanel and on a Mac | Next |
+| 1.1 | Hourly backups with a shorter history like Time Machine, a security review by somebody else, Windows, restore from the panel, SFTP and FTP for hosts that do not allow programs | |
 
 ## Rules that will not change
 
