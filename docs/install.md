@@ -2,6 +2,16 @@
 
 You need a server with [Docker](https://docs.docker.com/engine/install/) and Compose: a VPS or a NAS with a 64-bit processor (x86 or ARM), 1 GB of memory, and disk space for the backups. Shared hosting is fine for the machines that you back up, but not for the server.
 
+| Where | What it needs | Who says what is missing |
+|---|---|---|
+| The server | Docker with Compose 2.1.1 or newer, and the ports 80 and 443 free, or a proxy of your own (see `.env.example`) | `./setup.sh`, before it changes anything |
+| The server, only when it builds the image | 4 GB of memory, 10 GB of disk, `openssl` 1.1.1 or newer | `./setup.sh`, before it builds |
+| A machine | Linux or macOS, and `curl` or `wget`. No root, and nothing else: restic is inside | the installation |
+| A machine with a MySQL or PostgreSQL database | `mysqldump`, `mariadb-dump` or `pg_dump`. SQLite needs nothing | `respaldo add` and `respaldo doctor` |
+| A machine with a schedule | cron, systemd or launchd | `respaldo add` and `respaldo doctor` |
+
+Nothing is installed without you: you only read what is missing and where to find it.
+
 ## 1. The address
 
 Machines and browsers find the server under one address with HTTPS. Point a name to it, such as `backup.example.com`, and let the ports 80 and 443 through. The certificate comes by itself.

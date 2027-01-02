@@ -27,6 +27,26 @@ believe() {
     docker compose cp web:/certificates/caddy/pki/authorities/local/root.crt "$work/ca.crt" 2>/dev/null
 }
 
+if ./setup.sh 2>"$work/address.txt"; then exit 1; fi
+grep -q "say the address" "$work/address.txt"
+# missing <what `docker` does here> <text>...: everything that is missing is said, and nothing is changed.
+missing() {
+    printf '#!/bin/sh\n%s\n' "$1" >"$work/fake/docker"
+    shift
+    if PATH="$work/fake:$PATH" ./setup.sh https://localhost </dev/null 2>"$work/missing.txt"; then exit 1; fi
+    for text in "$@" "the port 18080" "nothing was changed"; do grep -q "$text" "$work/missing.txt"; done
+    [ "$(cat .env)" = RESPALDO_HTTP=127.0.0.1:18080 ]
+}
+mkdir "$work/fake"
+install -m 755 /dev/null "$work/fake/docker"
+echo RESPALDO_HTTP=127.0.0.1:18080 >.env
+python3 -m http.server --bind 127.0.0.1 18080 >/dev/null 2>&1 &
+until ss -Hltn "sport = :18080" | grep -q .; do sleep 0.1; done
+missing 'exit 127' "is not installed"
+missing 'case "$*" in *--help) echo --wait ;; *) echo "no daemon" >&2; exit 1 ;; esac' "does not answer: no daemon"
+kill $!
+rm .env
+ok "it says at once what is missing, and changes nothing"
 if ./setup.sh https://localhost </dev/null >/dev/null 2>&1; then exit 1; fi
 printf 'RESPALDO_ACCEPT_TERMS=yes\nRESPALDO_OFFICIAL=yes\n' >.env
 if ./setup.sh https://localhost; then exit 1; fi

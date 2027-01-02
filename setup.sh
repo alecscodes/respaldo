@@ -19,7 +19,7 @@ set_value() {
 }
 
 value() {
-    sed -n "s/^$1=//p" .env 2>/dev/null
+    sed -n "s/^$1=//p" .env 2>/dev/null || true # nothing before the first start
 }
 
 url=${1:-$(value RESPALDO_URL)}
@@ -34,7 +34,29 @@ if [ $# -gt 1 ]; then
     [ -n "$copy" ] || fail "unknown: $2"
     [ -n "${RESPALDO_RECOVERY_PASSWORD-}" ] || fail "RESPALDO_RECOVERY_PASSWORD is empty. The recovery kit says what it is"
 fi
-docker compose version >/dev/null 2>&1 || fail "this needs Docker with Compose: https://docs.docker.com/engine/install/"
+
+# Everything that is missing at once, before the questions and a long build.
+missing=
+need() {
+    echo "setup: $*" >&2
+    missing=yes
+}
+if ! docker compose up --help 2>/dev/null | grep -q -e --wait; then
+    need "Docker with a current Compose is not installed: https://docs.docker.com/engine/install/"
+elif ! problem=$(docker ps 2>&1 >/dev/null); then
+    need "Docker does not answer: $problem
+  Start it, or let this user use it: https://docs.docker.com/engine/install/linux-postinstall/"
+fi
+if command -v ss >/dev/null && [ -z "$(RESPALDO_URL=$url docker compose ps --quiet web 2>/dev/null)" ]; then
+    for name in HTTP:80 HTTPS:443; do
+        address=$(value "RESPALDO_${name%:*}")
+        port=${address##*:}
+        port=${port:-${name#*:}}
+        [ -z "$(ss -Hltn "sport = :$port")" ] ||
+            need "another program uses the port $port. Stop it, or if it is your own proxy, see .env.example"
+    done
+fi
+[ -z "$missing" ] || fail "nothing was changed. Run this again when that is solved"
 
 if [ "$(value RESPALDO_ACCEPT_TERMS)" != yes ]; then
     cat LICENSE DISCLAIMER.md
@@ -54,8 +76,17 @@ else
         # The images are those of a server that is older than this line in .env, or was started without this script.
         [ -z "$copy$(value RESPALDO_OFFICIAL)$(docker compose images --quiet)" ] ||
             fail "the image cannot be downloaded now, try again later. If the server had a release.pem, put it here"
-        openssl genpkey -algorithm ed25519 -out release.pem
+        openssl genpkey -algorithm ed25519 -out release.pem || {
+            rm -f release.pem
+            fail "a build needs openssl 1.1.1 or newer. Install it, and run this again"
+        }
     fi
+    memory=$(docker info --format '{{.MemTotal}}')
+    [ "$memory" -ge 3500000000 ] || # a machine that is sold with 4 GB has a little less
+        echo "Attention: the build needs 4 GB of memory, and here are $((memory / 1000000)) MB. It may stop halfway."
+    free=$(df -Pk "$(docker info --format '{{.DockerRootDir}}')" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    [ "${free:-10000000}" -ge 10000000 ] || # unknown where Docker runs in a virtual machine, as on a Mac
+        echo "Attention: the build needs 10 GB of disk, and only $((free / 1000000)) GB are free. It may stop halfway."
     echo "Building the image here. This takes 10 to 30 minutes."
     docker compose build
 fi
