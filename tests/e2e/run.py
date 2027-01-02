@@ -1214,7 +1214,7 @@ def linking(b):
 def panel(b):
     """What the owner changes while everything goes on."""
     blob(b.home + '/data/f.bin', 5, 1), b.setup(), b.run('now', 'site')
-    b.check('respaldo edit' in b.run('doctor', code=1).out, 'without a crontab doctor says which command uses the timer of the system'), program(b.bin + '/crontab', FAKE_CRONTAB)
+    b.check('respaldo edit' in b.run('doctor', code=1, env={'PATH': b.bin}).out, 'without a crontab doctor says which command uses the timer of the system'), program(b.bin + '/crontab', FAKE_CRONTAB)
     cron = lambda code=0: b.run('tick', code=code)
     choice = lambda **changes: {'retention': None, 'limit_mb': None, 'at': [], **changes}
     book = lambda: json.load(open(b.srv + '/state/me.site.json'))

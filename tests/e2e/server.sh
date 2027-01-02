@@ -81,8 +81,9 @@ ok "the panel is there"
 curl -fsSL https://localhost/install | sh
 respaldo terms --accept
 respaldo link https://localhost >"$work/link.txt" 2>&1 &
-until code=$(grep -oE '\b[A-Z2-9]{4}-?[A-Z2-9]{4}\b' "$work/link.txt"); do sleep 1; done
-owner POST "links/$(echo "$code" | tr -d -)" '{"machine": "me.test", "apps": []}'
+# The whole line, because a part of the fingerprint can look the same.
+until code=$(grep -xE ' *[A-Z2-9]{4}-[A-Z2-9]{4}' "$work/link.txt"); do sleep 1; done
+owner POST "links/$(echo "$code" | tr -d ' -')" '{"machine": "me.test", "apps": []}'
 wait $!
 ok "the machine is linked"
 respaldo add site --path "$HOME/site" --no-cron
