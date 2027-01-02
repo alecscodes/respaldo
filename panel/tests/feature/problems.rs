@@ -83,6 +83,12 @@ async fn a_missed_backup_is_said_once_a_day_until_it_is_there(app: Application) 
     app.travel(5.minutes());
     vault.answer(
         "GET /overview",
+        overview_now(|overview| overview["apps"][0]["running"] = json!("alex.web-1")),
+    );
+    assert!(messages().await?.is_empty(), "it only began, and can still fail");
+    app.travel(5.minutes());
+    vault.answer(
+        "GET /overview",
         overview_now(|overview| {
             overview["apps"][0]["backups"]["last"] = backup(3, -44);
             overview["machines"][0]["report"]["apps"]["alex.site"]["next"] = json!((NOW_MS + 63 * HOUR_MS) / 1000);
@@ -330,7 +336,8 @@ async fn many_problems_need_more_messages_and_none_is_lost(app: Application) -> 
 #[laravel::test]
 async fn an_administrator_without_apps_hears_that_the_disk_is_full(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    give_channel(&admin().await?).await?;
+    let (admin, maria) = (admin().await?, maria().await?);
+    give_channel(&admin).await?;
     vault.answer(
         "GET /overview",
         overview_now(|overview| {
@@ -342,6 +349,22 @@ async fn an_administrator_without_apps_hears_that_the_disk_is_full(app: Applicat
     );
     let expected = "Respaldo: 1 thing to look at\nserver: The disk of the server is full.";
     assert_eq!(messages().await?, [expected]);
+
+    let shelf = app.get("/shelf").acting_as(&admin).await;
+    shelf
+        .assert_inertia()
+        .has_count("notices", 1)
+        .equals("notices.0.kind", "disk_full")
+        .has_count("shelf.apps", 0);
+    let snooze = |user| {
+        app.post("/snoozes")
+            .acting_as(user)
+            .form([("kind", "disk_full"), ("about", "server"), ("days", "2")])
+    };
+    snooze(&maria).await.assert_not_found();
+    snooze(&admin).await.assert_redirect();
+    app.travel(1441.minutes());
+    assert!(messages().await?.is_empty(), "it was put off for two days");
     Ok(())
 }
 
@@ -354,7 +377,8 @@ fn with_a_copy() -> Application {
 #[laravel::test(app = with_a_copy)]
 async fn an_administrator_hears_that_the_panel_is_not_copied(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    give_channel(&admin().await?).await?;
+    let admin = admin().await?;
+    give_channel(&admin).await?;
     let old = "Respaldo: 1 thing to look at\npanel: The panel has not been copied for more than a day. Run respaldo-panel panel:copy on the server to see why.";
     assert!(messages().await?.is_empty(), "there is no off-site copy");
     vault.answer(
@@ -373,6 +397,11 @@ async fn an_administrator_hears_that_the_panel_is_not_copied(app: Application) -
     let about_it: Vec<_> = sent.iter().filter(|text| text.contains("panel:")).collect();
     assert_eq!(about_it, [old], "never since the vault started two days ago");
     assert_eq!(sent.len(), 2, "alex only hears about the new machine");
+    app.get("/shelf")
+        .acting_as(&admin)
+        .await
+        .assert_inertia()
+        .equals("notices.0.about", "panel");
     Ok(())
 }
 

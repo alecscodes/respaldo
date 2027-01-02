@@ -5,7 +5,7 @@ mod invitation;
 mod problem;
 mod user;
 
-pub use audit_entry::{AuditEntry, IP_ADDRESS};
+pub use audit_entry::{AuditEntry, CONSOLE, IP_ADDRESS};
 pub use channel::{Channel, ChannelKind, ChannelPolicy};
 pub use critical_app::CriticalApp;
 pub use invitation::Invitation;

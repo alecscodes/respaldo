@@ -1,4 +1,4 @@
-import { Link, router } from '@inertiajs/react';
+import { Link, router, usePage } from '@inertiajs/react';
 import { type SubmitEvent, useState } from 'react';
 
 import { Picker } from '@/components/archives/picker';
@@ -10,7 +10,7 @@ import { Button, LinkButton, SmallButton } from '@/components/ui/button';
 import { Field, FieldError } from '@/components/ui/field';
 import { SidePanel } from '@/components/ui/side-panel';
 import { AppLayout } from '@/layouts/app-layout';
-import { countOf, formatBytes, formatDuration, useDates } from '@/lib/format';
+import { countOf, formatBytes, formatDuration, nameOf, useDates } from '@/lib/format';
 import { MOST_FILES, type Picked } from '@/lib/picked';
 import {
     continueUpload,
@@ -37,6 +37,7 @@ const textOf = ({ state, sent, size, secondsLeft }: Sending): string => {
     if (state === 'done') return 'Done, checked';
     if (state === 'checking') return 'Everything has arrived. The server saves it now, and you can close this page.';
     const progress = `${formatBytes(sent)} of ${formatBytes(size)}`;
+    if (state === 'waiting') return `${progress}. The server saves this first, and then takes the rest.`;
     if (state !== 'sending') return `${progress}, ${state}`;
     return secondsLeft === undefined ? progress : `${progress}, ${formatDuration(secondsLeft)} left`;
 };
@@ -54,7 +55,9 @@ const Running = ({ upload, onCancel }: { upload: Sending; onCancel: () => void }
                     <SmallButton onClick={() => forgetUpload(id)}>Hide</SmallButton>
                 </>
             )}
-            {state === 'sending' && <SmallButton onClick={() => pauseUpload(id)}>Pause</SmallButton>}
+            {(state === 'sending' || state === 'waiting') && (
+                <SmallButton onClick={() => pauseUpload(id)}>Pause</SmallButton>
+            )}
             {(state === 'paused' || state === 'stopped') && (
                 <SmallButton onClick={() => resumeUpload(id)}>{state === 'paused' ? 'Go on' : 'Try again'}</SmallButton>
             )}
@@ -168,6 +171,8 @@ const NewUpload = ({ picked, onClose }: { picked: Picked[]; onClose: () => void 
 export default function Index({ uploads, backups }: { uploads: OpenUpload[]; backups: Backup[] }) {
     const { moment } = useDates();
     const own = useUploads();
+    const machines = usePage().props.shelf?.machines ?? [];
+    const readers = machines.filter(({ apps }) => apps.map(nameOf).includes('archives'));
     const [picked, setPicked] = useState<Picked[]>([]);
     const [cancelled, setCancelled] = useState<{ id: string; label: string }>();
     const others = uploads.filter(({ id }) => own.every((upload) => upload.id !== id));
@@ -181,6 +186,16 @@ export default function Index({ uploads, backups }: { uploads: OpenUpload[]; bac
                         What you upload by hand, such as an old disk or a console. It is encrypted like every backup,
                         and never deleted by itself.
                     </p>
+                    {readers.length > 0 && (
+                        <p>
+                            {readers.map(({ id }) => nameOf(id)).join(', ')} can also read all of it. You choose the
+                            apps of each machine on the page{' '}
+                            <Link href="/machines" className="font-bold underline">
+                                Machines
+                            </Link>
+                            .
+                        </p>
+                    )}
                 </div>
                 {window.isSecureContext ? (
                     <Picker title="Drop files or folders here" onPick={setPicked}>

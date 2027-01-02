@@ -1,10 +1,11 @@
 use laravel::inertia::{self, Props, RootPage, props};
 use laravel::prelude::*;
+use laravel::time::Timestamp;
 use laravel::view::Html;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::http::handlers::confirmations::is_confirmed;
+use crate::http::handlers::confirmations::confirmed_until;
 use crate::models::{CriticalApp, User};
 use crate::problems::{self, AppState};
 use crate::services::vault::{App, Machine, Overview, Retention, Vault, short_name};
@@ -37,13 +38,13 @@ impl inertia::Middleware for HandleInertiaRequests {
 
     async fn share(&self, request: &Request) -> laravel::Result<Props> {
         let Some(user) = request.user::<User>().await? else {
-            return Ok(props! { user => None::<User>, shelf => None::<Shelf>, isConfirmed => false });
+            return Ok(props! { user => None::<User>, shelf => None::<Shelf>, confirmedUntil => None::<Timestamp> });
         };
         let session = request.session()?.clone();
         let shared = json!({ "name": &user.name, "is_admin": user.is_admin, "time_zone": &user.time_zone });
         Ok(props! {
             user => shared,
-            isConfirmed => inertia::lazy(async move || is_confirmed(&session)),
+            confirmedUntil => inertia::lazy(async move || confirmed_until(&session)),
             shelf => inertia::lazy(async move || shelf(&user).await),
         })
     }

@@ -9,7 +9,8 @@ import { SmallButton } from '@/components/ui/button';
 import { AppLayout } from '@/layouts/app-layout';
 import { useColours } from '@/lib/colours';
 import { isOnShelf } from '@/lib/files';
-import { BYTES_PER_MB, countOf, formatBytes, nameOf } from '@/lib/format';
+import { BYTES_PER_MB, countOf, endOfTrash, formatBytes, nameOf, useDates } from '@/lib/format';
+import { isBusy, usePollWhile } from '@/lib/poll';
 import type { App, AppState } from '@/types';
 
 type Notice = { kind: string; about: string; text: string; snoozed_until: string | null };
@@ -22,11 +23,14 @@ const usedBy = (app: App) => app.space?.used ?? 0;
 /** Such as "Six tapes up to date, one blank". */
 const headlineOf = (apps: App[]) => {
     const count = (...states: AppState[]) => apps.filter((app) => states.includes(app.state)).length;
-    const good = count('done', 'warnings', 'recording');
+    const good = count('done', 'warnings');
+    const more = (number: number, word: string) =>
+        number > 0 && `${(NUMBERS[number] ?? `${number}`).toLowerCase()} ${word}`;
     const parts = [
         `${NUMBERS[good] ?? good} ${good === 1 ? 'tape' : 'tapes'} up to date`,
-        count('missing') > 0 && `${(NUMBERS[count('missing')] ?? `${count('missing')}`).toLowerCase()} blank`,
-        count('failed') > 0 && `${(NUMBERS[count('failed')] ?? `${count('failed')}`).toLowerCase()} failed`,
+        more(count('recording'), 'recording'),
+        more(count('missing'), 'blank'),
+        more(count('failed'), 'failed'),
     ];
     return parts.filter(Boolean).join(', ');
 };
@@ -110,6 +114,7 @@ const signOf = (kind: string) =>
     kind === 'failed' ? 'failed' : kind === 'missed' || kind === 'silent' ? 'missing' : 'warnings';
 
 const Notices = ({ notices, apps }: { notices: Notice[]; apps: App[] }) => {
+    const { moment } = useDates();
     const isApp = (about: string) => apps.some((app) => app.id === about);
     const snooze = ({ kind, about }: Notice, days: number) =>
         router.post('/snoozes', { kind, about, days }, { preserveScroll: true });
@@ -130,7 +135,7 @@ const Notices = ({ notices, apps }: { notices: Notice[]; apps: App[] }) => {
                                 <SmallButton onClick={() => snooze(notice, 7)}>1 week</SmallButton>
                             </>
                         ) : (
-                            <span className="font-semibold text-muted">Snoozed</span>
+                            <span className="font-semibold text-muted">Snoozed until {moment(notice.snoozed_until)}</span>
                         )}
                         {isApp(notice.about) && (
                             <Link href={`/apps/${nameOf(notice.about)}`} className="font-bold underline">
@@ -181,9 +186,11 @@ const EmptyShelf = ({ hasMachine }: { hasMachine: boolean }) => (
 
 export default function Home({ notices }: { notices: Notice[] }) {
     const { shelf } = usePage().props;
+    const { day } = useDates();
     const all = shelf?.apps ?? [];
     const apps = all.filter(isOnShelf);
     const removed = all.filter((app) => app.backups.removed_ms !== null);
+    usePollWhile(apps.some(isBusy), 'notices');
 
     return (
         <AppLayout>
@@ -210,7 +217,8 @@ export default function Home({ notices }: { notices: Notice[] }) {
                                 <Row key={app.name}>
                                     <Sign name="trash" isLabelled />
                                     <span className="flex-1">
-                                        <b>{app.name}</b> is deleted for good 7 days after it was removed.
+                                        <b>{app.name}</b> is deleted for good on{' '}
+                                        {day(endOfTrash(app.backups.removed_ms ?? 0))}.
                                     </span>
                                     <SmallButton onClick={() => router.delete(`/apps/${app.name}/removal`)}>
                                         Bring it back

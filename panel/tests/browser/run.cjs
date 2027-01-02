@@ -201,6 +201,24 @@ async function main() {
         assert.equal(await page.getByRole('row').count(), 6);
     });
 
+    await step('the page follows a backup, and what was there before stays', async () => {
+        await page.goto(`${url}/apps/site`);
+        const isPoll = (response) => response.request().headers()['x-inertia-partial-data']?.includes('shelf');
+        const poll = page.waitForResponse(isPoll, { timeout: 30_000 });
+        await button('Back up now').click();
+        const toast = page.getByText('Its machines start within 5 minutes.');
+        await toast.waitFor();
+        await button('Show what each backup would free').click();
+        await sees('frees');
+        await poll;
+        await machine.run('now', 'site', '--label', 'asked for');
+        await page.getByText('asked for').waitFor({ timeout: 30_000 });
+        await sees('frees');
+        assert.ok(await toast.isVisible());
+        await button('Close').click();
+        await toast.waitFor({ state: 'detached' });
+    });
+
     await step('an upload that was cut off goes on after the page was closed', async () => {
         const [large, other] = [`${folder}/disk.img`, `${folder}/other/disk.img`];
         const content = randomBytes(3 * PIECE + 5);
@@ -208,7 +226,10 @@ async function main() {
         fs.mkdirSync(`${folder}/other`);
         fs.writeFileSync(other, 'x');
         page.on('dialog', (dialog) => dialog.accept()); // the page warns before it is closed
-        await page.getByRole('link', { name: 'Archives' }).click();
+        await machine.run('upload', `${machine.home}/data`);
+        await page.reload();
+        await page.getByRole('link', { name: 'Archives', exact: true }).click();
+        await sees('can also read all of it');
         await page.evaluate(() => {
             const send = XMLHttpRequest.prototype.send;
             XMLHttpRequest.prototype.send = function (body) {
@@ -239,6 +260,49 @@ async function main() {
         assert.ok(fs.readFileSync(back.path).equals(content));
     });
 
+    await step('an upload waits for the server, and a lost answer does not stop it', async () => {
+        const image = `${folder}/second.img`;
+        fs.writeFileSync(image, randomBytes(2 * PIECE + 5));
+        let isFull = true;
+        await page.route('**/-/uploads/*', async (route) => {
+            const response = await route.fetch();
+            await route.fulfill({ response, json: { ...(await response.json()), ...(isFull && { until: 1 }) } });
+        });
+        proxy.pieces.length = 0;
+        proxy.late = 2;
+        await page.getByRole('link', { name: 'Archives', exact: true }).click();
+        await page.getByLabel('Files', { exact: true }).setInputFiles(image);
+        await button('Upload').click();
+        await sees('The server saves this first, and then takes the rest');
+        assert.deepEqual(proxy.pieces, [0]);
+        isFull = false;
+        await page.getByText('Done, checked').nth(1).waitFor({ timeout: 60_000 });
+        assert.deepEqual(proxy.pieces.toSorted(), [0, 1, 2]);
+        await page.unroute('**/-/uploads/*');
+    });
+
+    await step('the page asks for the password again when it was given too long ago', async () => {
+        await machine.run('now', 'site', '--label', 'a mistake');
+        await page.goto(`${url}/apps/site`);
+        await page.getByRole('button', { name: /a mistake/ }).click();
+        await button('Move to the trash').click();
+        const dialog = page.getByRole('dialog');
+        await dialog.getByText('It is deleted for good').waitFor();
+        assert.equal(await field('Password').count(), 0, 'it was given a moment ago');
+        await page.clock.setSystemTime(Date.now() + 11 * 60_000);
+        await button('Move to the trash').click();
+        await field('Password').fill(PASSWORD);
+        await field('Code from your app').fill(recoveryCodes[2]);
+        await button('Move to the trash').click();
+        await dialog.waitFor({ state: 'detached' });
+        await page.clock.setSystemTime(Date.now());
+        const backups = JSON.parse(await machine.run('list', 'site', '--json'));
+        assert.deepEqual(
+            backups.filter(({ trashed }) => trashed !== null).map(({ label }) => label),
+            ['a mistake'],
+        );
+    });
+
     await step('the off-site copy has everything, also this panel, and the kit opens it', async () => {
         const place = `${folder}/offsite`;
         await run(PANEL_BIN, ['panel:copy'], options);
@@ -262,6 +326,8 @@ async function main() {
         );
         await button('Download it').click();
         assert.equal(await early, 'none');
+        await field('Password').fill(PASSWORD);
+        await field('Code from your app').fill(recoveryCodes[3]);
         const kit = await saved(() => button('Download it').click());
         assert.equal(kit.name, 'respaldo-recovery.txt');
         await button('I have kept it').click();

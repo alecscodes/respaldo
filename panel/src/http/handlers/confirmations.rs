@@ -12,12 +12,10 @@ use crate::models::User;
 
 pub const MINUTES: i64 = 10;
 
-/// The same answer that `RequirePassword` gives on the routes of dangerous actions, from the same place.
-pub fn is_confirmed(session: &Session) -> bool {
-    let confirmed_at = session.get::<SystemTime>("auth.password_confirmed_at");
-    confirmed_at
-        .and_then(|time| Timestamp::try_from(time).ok())
-        .is_some_and(|time| time + MINUTES.minutes() > laravel::now().timestamp())
+/// Until when `RequirePassword` lets this session do dangerous actions, from the same place.
+pub fn confirmed_until(session: &Session) -> Option<Timestamp> {
+    let confirmed_at = session.get::<SystemTime>("auth.password_confirmed_at")?;
+    Some(Timestamp::try_from(confirmed_at).ok()? + MINUTES.minutes())
 }
 
 #[laravel::auth::page(confirm_password)]

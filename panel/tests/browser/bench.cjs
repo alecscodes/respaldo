@@ -87,7 +87,8 @@ const environment = (port, url, database) => ({
 
 /**
  * Sends `/-/` to the vault and everything else to the panel, as Caddy does. Only as many pieces of uploads as `lets`
- * get through, and `pieces` are the numbers of those that the vault took.
+ * get through, and `pieces` are the numbers of those that the vault took. The answer for the piece `late` is the one
+ * that comes when it was sent again after the upload was complete.
  */
 async function startProxy(port, panel, vault) {
     const proxy = { lets: Infinity, pieces: [] };
@@ -98,7 +99,8 @@ async function startProxy(port, panel, vault) {
         const to = { host: '127.0.0.1', port: path.startsWith('/-/') ? vault : panel, method, path, headers };
         const onward = http.request(to, (found) => {
             if (isPiece && found.statusCode === 200) proxy.pieces.push(Number(path.split('/').at(-1)));
-            answer.writeHead(found.statusCode, found.headers);
+            const isLate = isPiece && path.endsWith(`/${proxy.late}`);
+            answer.writeHead(isLate ? 404 : found.statusCode, found.headers);
             found.pipe(answer);
         });
         onward.on('error', () => answer.destroy());

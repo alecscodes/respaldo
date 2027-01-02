@@ -4,6 +4,8 @@ use laravel::time::Timestamp;
 
 use crate::models::User;
 
+/// The actor of the commands on the server. No user can have this name, and read what was done to others.
+pub const CONSOLE: &str = "the server";
 /// Where a request came from, in its context.
 pub const IP_ADDRESS: &str = "ip-address";
 

@@ -1,5 +1,7 @@
 //! What users change about themselves, and their channels.
 
+use std::io::{Read, Write};
+
 use app::models::{Channel, ChannelKind};
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -131,7 +133,11 @@ async fn a_channel_is_saved_encrypted_and_never_shown(app: Application) -> larav
         ("telegram", "42", "1:a/../../x", "token"),
         ("ntfy", "https://ntfy.sh/topic", "a b", "token"),
     ] {
-        add(kind, address, token).await.assert_invalid_in("channel", &[field]);
+        add(kind, address, token)
+            .await
+            .assert_invalid_in("channel", &[field])
+            .assert_session_missing_input("address")
+            .assert_session_missing_input("token");
     }
     add("telegram", "42", "123:secret")
         .await
@@ -148,7 +154,16 @@ async fn a_channel_is_saved_encrypted_and_never_shown(app: Application) -> larav
         .equals("channels.0.kind", "telegram");
     page.assert_dont_see("123:secret");
 
-    for _ in 0..9 {
+    // As long as one of Discord.
+    let long = concat!(
+        "https://discord.example/api/webhooks/1234567890123456789/",
+        "abcdefghijklmnopqrstuvwxyz"
+    );
+    add("webhook", long, "")
+        .await
+        .assert_redirect_to("/settings")
+        .assert_valid(&["address"]);
+    for _ in 0..8 {
         add("ntfy", "https://ntfy.sh/topic", "")
             .await
             .assert_redirect_to("/settings");
@@ -301,5 +316,33 @@ fn app_with_internal_webhooks() -> Application {
 #[laravel::test(app = app_with_internal_webhooks)]
 async fn the_administrator_can_allow_internal_addresses(app: Application) -> laravel::Result<()> {
     assert!(internal_address_is_called(&app).await?);
+    Ok(())
+}
+
+/// The service of a user can answer without an end, and the panel has to keep nothing of it.
+#[laravel::test(app = app_with_internal_webhooks)]
+async fn the_rest_of_an_answer_is_not_waited_for(app: Application) -> laravel::Result<()> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let alex = alex().await?;
+    let channel = create!(Channel {
+        user_id: alex.id,
+        kind: ChannelKind::Webhook,
+        address: format!("http://{}/", listener.local_addr()?)
+    })
+    .await?;
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 4096]).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000000000\r\n\r\nmore follows")
+            .unwrap();
+        // Until the panel closes the connection.
+        while stream.read(&mut [0; 4096]).is_ok_and(|length| length > 0) {}
+    });
+    app.post(format!("/settings/channels/{}/test", channel.id))
+        .acting_as(&alex)
+        .await
+        .assert_redirect();
+    assert_eq!(channel.fresh().await?.unwrap().last_error, None);
     Ok(())
 }

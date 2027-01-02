@@ -4,8 +4,9 @@ use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde::Serialize;
 
+use crate::actions::find_problems;
 use crate::models::{Problem, User};
-use crate::problems::{self, Finding};
+use crate::problems::Finding;
 use crate::services::vault::Vault;
 
 #[derive(Serialize)]
@@ -18,8 +19,8 @@ struct Notice {
 #[laravel::auth::page(home)]
 pub async fn index(user: Authenticated<User>, vault: Inject<Vault>) -> laravel::Result<Page> {
     let now = laravel::now().timestamp();
-    let findings = match vault.account(&user).overview().await {
-        Ok(overview) => problems::find(&overview, &user, now),
+    let findings = match vault.overview_for(&user).await {
+        Ok(overview) => find_problems(&overview, &user, now).await?,
         Err(_) => vec![],
     };
     let snoozed = Problem::query()

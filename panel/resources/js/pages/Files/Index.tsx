@@ -278,6 +278,7 @@ function ServerRows<T>({ address, label, empty, rowOf, onOpen, onChoose, onUp }:
             </p>
             {items.length > 0 && (
                 <Rows
+                    key={address}
                     label={label}
                     count={items.length}
                     rowAt={(index) => rowOf(items[index])}

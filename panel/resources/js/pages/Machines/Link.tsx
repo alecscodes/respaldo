@@ -81,6 +81,7 @@ const Visitor = ({ code, visit }: { code: string; visit: Visit }) => {
 };
 
 export default function Link({ code, visit }: Props) {
+    const { errors } = usePage().props;
     const [typed, setTyped] = useState(code);
 
     const look = (event: SubmitEvent) => {
@@ -106,6 +107,7 @@ export default function Link({ code, visit }: Props) {
                         onChange={(event) => setTyped(plain(event.target.value))}
                     />
                     <p className="text-muted">The code works once, for 10 minutes.</p>
+                    <FieldError>{errors.code}</FieldError>
                     {code !== '' && visit === null && (
                         <FieldError>
                             No machine shows this code now. Check it, or run the command again for a new one.

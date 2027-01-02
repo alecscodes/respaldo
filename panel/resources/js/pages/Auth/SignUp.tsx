@@ -2,7 +2,7 @@ import { Form, usePage } from '@inertiajs/react';
 
 import { Terms } from '@/components/terms';
 import { Button } from '@/components/ui/button';
-import { Field } from '@/components/ui/field';
+import { Field, FieldError } from '@/components/ui/field';
 import { GuestLayout } from '@/layouts/guest-layout';
 
 type Props = { needsCode: boolean; limitGb?: number | null };
@@ -63,6 +63,7 @@ export default function SignUp({ needsCode, limitGb }: Props) {
                             name="time_zone"
                             value={Intl.DateTimeFormat().resolvedOptions().timeZone}
                         />
+                        <FieldError>{errors.time_zone}</FieldError>
                         <Terms error={errors.terms} />
                         <Button type="submit" variant="primary" disabled={processing}>
                             Continue

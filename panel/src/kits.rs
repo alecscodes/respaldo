@@ -94,7 +94,10 @@ its file release.pem too: the programs on your machines only take updates signed
 1. A NEW SERVER
 
 Do not start the old server again. Let its address lead to the new one, which needs
-Docker. For SFTP put the private key in the folder respaldo as offsite.key first.
+Docker. Before the last line write again what you had changed on the old one, in the
+folder respaldo: your own lines in .env, such as RESPALDO_DATA, and
+compose.override.yaml, which shows the vault a copy on another disk. For SFTP put the
+private key there as offsite.key.
 
     git clone https://github.com/alecscodes/respaldo.git && cd respaldo
     export RESPALDO_RECOVERY_PASSWORD={password}

@@ -26,6 +26,9 @@ export function nameOf(id: string): string {
     return id.slice(id.indexOf('.') + 1);
 }
 
+/** When the vault deletes for good what was removed or put in the trash so long ago. */
+export const endOfTrash = (ageMs: number) => Date.now() - ageMs + 7 * 24 * 3600 * 1000;
+
 const formatIn = (timeZone: string, options: Intl.DateTimeFormatOptions) => (moment: number | string) =>
     new Intl.DateTimeFormat('en-GB', { timeZone, ...options }).format(new Date(moment));
 
@@ -34,8 +37,14 @@ export function useDates() {
     const timeZone = usePage().props.user?.time_zone ?? 'UTC';
     return {
         time: formatIn(timeZone, { hour: '2-digit', minute: '2-digit' }),
-        day: formatIn(timeZone, { weekday: 'long', day: 'numeric', month: 'long' }),
-        moment: formatIn(timeZone, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }),
+        day: formatIn(timeZone, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }),
+        moment: formatIn(timeZone, {
+            day: 'numeric',
+            month: 'short',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+        }),
         /** Such as 2026-12-31, to compare and to count with. */
         date: (moment: number | string) => new Date(moment).toLocaleDateString('sv-SE', { timeZone }),
     };

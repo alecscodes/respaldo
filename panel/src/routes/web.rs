@@ -67,7 +67,6 @@ fn signed_in(route: &mut Router) {
     route.delete("/apps/{app}/critical", critical_apps::destroy);
     route.post("/apps/{app}/backup-requests", backup_requests::store);
     route.post("/apps/{app}/backups/{number}/keep", kept_backups::store);
-    route.post("/apps/{app}/backups/{number}/trash", trashed_backups::store);
     route.delete("/apps/{app}/backups/{number}/trash", trashed_backups::destroy);
     route.delete("/apps/{app}/removal", removed_apps::destroy);
 
@@ -125,6 +124,7 @@ fn signed_in(route: &mut Router) {
 fn dangerous(route: &mut Router) {
     route.delete("/apps/{app}", apps::destroy);
     route.delete("/apps/{app}/backups/{number}/keep", kept_backups::destroy);
+    route.post("/apps/{app}/backups/{number}/trash", trashed_backups::store);
     route.get("/apps/{app}/kit", kits::show);
     route.post("/apps/{app}/acceptance", acceptances::store);
     route.post("/apps/{app}/trusted-machines/{machine}", trusted_machines::store);

@@ -177,6 +177,13 @@ pub fn find_in_panel_copy(
     })
 }
 
+pub fn is_running(overview: &Overview, app: &str) -> bool {
+    overview
+        .apps
+        .iter()
+        .any(|known| known.id == app && known.running.is_some())
+}
+
 fn is_own(id: &str, user: &User) -> bool {
     id.split_once('.').is_some_and(|(account, _)| account == user.name)
 }

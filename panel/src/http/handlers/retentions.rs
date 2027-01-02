@@ -2,7 +2,7 @@ use laravel::auth::Authenticated;
 use laravel::prelude::*;
 
 use crate::http::handlers::back_with;
-use crate::http::handlers::confirmations::{self, is_confirmed};
+use crate::http::handlers::confirmations::{self, confirmed_until};
 use crate::models::{AuditEntry, User};
 use crate::names::Name;
 use crate::services::vault::{Choice, Retention, Vault};
@@ -28,7 +28,9 @@ pub async fn update(
 ) -> laravel::Result<Redirect> {
     let account = vault.account(&user);
     let retention = Retention { daily, weekly, monthly };
-    if account.retention(&app).await?.keeps_more_than(&retention) && !is_confirmed(&session) {
+    if account.retention(&app).await?.keeps_more_than(&retention)
+        && confirmed_until(&session).is_none_or(|until| until <= laravel::now().timestamp())
+    {
         return Ok(redirect!(confirmations::create));
     }
     let change = |choice| Choice {

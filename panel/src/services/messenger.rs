@@ -58,6 +58,8 @@ async fn deliver(channel: &Channel, title: &str, text: &str) -> Result<(), Strin
             }
         })
         .ensure_successful()
+        // Nobody reads the answer, and the service of a user could send one that never ends.
+        .stream()
         .await;
     match answer {
         Ok(_) => Ok(()),

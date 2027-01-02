@@ -3,7 +3,7 @@ use laravel::console::{Console, command};
 use laravel::crypt::Encrypted;
 use laravel::model::{create, update};
 
-use crate::models::{AuditEntry, User};
+use crate::models::{AuditEntry, CONSOLE, User};
 
 /// Give a user who is locked out a new password, and let them set up two-factor again.
 #[command("user:reset")]
@@ -22,7 +22,7 @@ async fn reset_user(
     .await?;
     create!(AuditEntry {
         account: &name,
-        actor: "server",
+        actor: CONSOLE,
         text: "Reset the password and two-factor on the server.",
         created_at: laravel::now(),
     })

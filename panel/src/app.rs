@@ -48,6 +48,8 @@ pub fn configure() -> ApplicationBuilder {
             });
         })
         .with_errors(|errors, _| {
+            // The address and the token of a channel are as good as a password.
+            errors.dont_flash(["address", "token"]);
             // Somebody who pressed a button stays on the page and reads there why it did not work.
             errors.render(|error: &VaultError, request, _| {
                 if request.method() == "GET" || request.expects_json() {
