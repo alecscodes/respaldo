@@ -7,10 +7,8 @@
 
 use crate::{BAD_REQUEST, Fail, Res, Vault, auth::Caller, deny, io, registry::Book, space, store};
 use anyhow::Context;
-use axum::{
-    body::{Body, to_bytes},
-    http::StatusCode,
-};
+use axum::{body::BodyDataStream, http::StatusCode};
+use futures_util::StreamExt;
 use respaldo_protocol::{Backup, Begin, Finish, PROOF_WINDOW_MS, Proof, now_ms, sha256_hex, warn};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -331,12 +329,18 @@ impl Runs {
     }
 }
 
-pub async fn read_text(body: Body, caller: &Caller) -> Res<String> {
-    let body = to_bytes(body, 64 << 10).await.map_err(|_| BAD_REQUEST)?;
-    if sha256_hex(&body) != caller.body_hash {
+pub async fn read_text(body: &mut BodyDataStream, caller: &Caller) -> Res<String> {
+    let mut text = Vec::new();
+    while let Some(chunk) = body.next().await {
+        text.extend_from_slice(&chunk.map_err(|_| BAD_REQUEST)?);
+        if text.len() > 64 << 10 {
+            return Err(BAD_REQUEST);
+        }
+    }
+    if sha256_hex(&text) != caller.body_hash {
         return Err((StatusCode::BAD_REQUEST, "the content was damaged on the way"));
     }
-    String::from_utf8(body.into()).map_err(|_| BAD_REQUEST)
+    String::from_utf8(text).map_err(|_| BAD_REQUEST)
 }
 
 pub async fn require_app(vault: &Vault, app: &str) -> Res<()> {
@@ -347,7 +351,7 @@ pub async fn require_app(vault: &Vault, app: &str) -> Res<()> {
 }
 
 /// Returns the number of the backup when the machine may start, and nothing while the vault is still tidying up.
-pub async fn begin(vault: &Arc<Vault>, app: &str, caller: &Caller, body: Body) -> Res<Option<u64>> {
+pub async fn begin(vault: &Arc<Vault>, app: &str, caller: &Caller, body: &mut BodyDataStream) -> Res<Option<u64>> {
     let Caller { machine, time_ms, .. } = caller;
     let known: Begin = serde_json::from_str(&read_text(body, caller).await?).map_err(|_| BAD_REQUEST)?;
     require_app(vault, app).await?;
@@ -429,7 +433,7 @@ pub async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<V
 }
 
 /// The vault decides that a backup exists, not the machine: every part has to be here, and new.
-pub async fn finish(vault: &Vault, app: &str, caller: &Caller, body: Body) -> Res<()> {
+pub async fn finish(vault: &Vault, app: &str, caller: &Caller, body: &mut BodyDataStream) -> Res<()> {
     let body = read_text(body, caller).await?;
     let Finish { number, parts, .. } = Finish::parse(&body).ok_or(BAD_REQUEST)?;
     let _turn = vault.runs.turn.lock().await;

@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, anyhow, ensure};
 use axum::{
-    body::Body,
+    body::BodyDataStream,
     http::{HeaderMap, StatusCode},
 };
 use respaldo_protocol::{
@@ -308,7 +308,13 @@ pub async fn show(vault: &Vault, ticket: &str) -> Res<Value> {
 }
 
 /// Takes one piece of an upload.
-pub async fn receive(vault: &Vault, ticket: &str, piece: u64, headers: &HeaderMap, body: Body) -> Res<()> {
+pub async fn receive(
+    vault: &Vault,
+    ticket: &str,
+    piece: u64,
+    headers: &HeaderMap,
+    body: &mut BodyDataStream,
+) -> Res<()> {
     let (app, upload) = use_ticket(vault, ticket)?;
     let done = vault.registry.read(&app, |book| book.uploads.get(&upload).map(|upload| upload.done.len())).await?;
     let done = done.ok_or(NO_UPLOAD)?; // after a lost answer the browser asks, and hears that all is complete

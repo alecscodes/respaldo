@@ -1725,6 +1725,7 @@ def rules(b):
     b.setup(apps=(('m1', 'site'), ('m2', 'site')), init=False)
     b.check(b.ask('POST', '/me.site/') == 200, 'a machine adds an app'), b.allow('m2')
     b.check(b.ask('POST', '/me.site/', machine='m2') == 409, 'while one machine creates an app, another one cannot')
+    b.check(b.ask('POST', '/me.site/data/' + hashlib.sha256(bytes(16 * MB)).hexdigest(), bytes(16 * MB), machine='m2') == 409, 'a refusal arrives also when much was being sent')
     b.ask('POST', f"/me.site/keys/{hashlib.sha256(b'key').hexdigest()}", b'key')  # and then it was interrupted
     both = [b.agent('init', 'site', machine=m, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for m in ('m1', 'm2')]
     b.check([p.wait() for p in both] == [0, 1], 'of two machines that create it at once, one succeeds')
