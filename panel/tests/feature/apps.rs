@@ -4,7 +4,7 @@ use app::models::{AuditEntry, CriticalApp};
 use laravel::testing::prelude::*;
 use serde_json::Value;
 
-use crate::fake_vault::{FakeVault, NOW, alex, backup, maria, overview};
+use crate::fake_vault::{FakeVault, alex, backup, maria, overview};
 
 /// The choice in the overview, as the vault gets it back after a change.
 const CHOICE: &str = r#"{"retention":null,"limit_mb":1024,"at":["03:00"]}"#;
@@ -47,7 +47,6 @@ async fn the_page_of_an_app_shows_its_backups(app: Application) -> laravel::Resu
 async fn the_shelf_has_only_the_problems_that_are_there(app: Application) -> laravel::Result<()> {
     FakeVault::start(&app);
     let alex = alex().await?;
-    app.travel_to(NOW.parse::<laravel::time::Timestamp>()?);
     app.get("/shelf")
         .acting_as(&alex)
         .await
@@ -310,7 +309,6 @@ async fn an_app_is_critical_for_its_own_user_only(app: Application) -> laravel::
 async fn a_problem_can_be_snoozed(app: Application) -> laravel::Result<()> {
     FakeVault::start(&app);
     let (alex, maria) = (alex().await?, maria().await?);
-    app.travel_to(NOW.parse::<laravel::time::Timestamp>()?);
     app.travel(17.hours());
     let snooze = |days: &'static str| {
         app.post("/snoozes")

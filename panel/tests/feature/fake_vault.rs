@@ -12,10 +12,11 @@ use app::services::vault::Vault;
 use laravel::http::client::{self, HttpFake};
 use laravel::model::create;
 use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
 use serde_json::Value;
 
 /// 2026-12-31 12:00 UTC, a Thursday. The machine and the app of alex are fine then.
-pub const NOW: &str = "2026-12-31T12:00:00Z";
+const NOW: &str = "2026-12-31T12:00:00Z";
 pub const NOW_MS: i64 = 1_798_718_400_000;
 pub const HOUR_MS: i64 = 3_600_000;
 
@@ -29,8 +30,9 @@ struct State {
 pub struct FakeVault(Arc<Mutex<State>>);
 
 impl FakeVault {
-    /// Takes the place of the real one, with the app `site` and the machine `web-1` of alex.
+    /// Takes the place of the real one, with the app `site` and the machine `web-1` of alex. It is `NOW` from then on.
     pub fn start(app: &Application) -> Self {
+        app.travel_to(NOW.parse::<Timestamp>().unwrap());
         let socket = Self::socket();
         let listener = UnixListener::bind(&socket).unwrap();
         app.swap(Vault::at(socket));

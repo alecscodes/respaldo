@@ -8,7 +8,7 @@ use laravel::time::Timestamp;
 use laravel::{cache, db, task};
 use serde_json::Value;
 
-use crate::fake_vault::{FakeVault, HOUR_MS, NOW, NOW_MS, admin, alex, backup, fake_services, maria, overview};
+use crate::fake_vault::{FakeVault, HOUR_MS, NOW_MS, admin, alex, backup, fake_services, maria, overview};
 
 async fn give_channel(user: &User) -> laravel::Result<()> {
     create!(Channel {
@@ -21,8 +21,7 @@ async fn give_channel(user: &User) -> laravel::Result<()> {
 }
 
 /// Alex with a channel, at noon in UTC, after the first message about the machine that is already there.
-async fn alex_with_channel(app: &Application) -> laravel::Result<User> {
-    app.travel_to(NOW.parse::<Timestamp>()?);
+async fn alex_with_channel() -> laravel::Result<User> {
     let alex = alex().await?;
     give_channel(&alex).await?;
     assert_eq!(
@@ -64,7 +63,7 @@ fn overview_now(change: impl FnOnce(&mut Value)) -> Value {
 #[laravel::test]
 async fn a_missed_backup_is_said_once_a_day_until_it_is_there(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    alex_with_channel(&app).await?;
+    alex_with_channel().await?;
     assert!(messages().await?.is_empty(), "all is well");
 
     // The backup should have been made at 03:00, and nobody is told before 08:00.
@@ -98,7 +97,7 @@ async fn a_missed_backup_is_said_once_a_day_until_it_is_there(app: Application) 
 #[laravel::test]
 async fn an_app_that_no_machine_reports_any_more_is_missed(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    alex_with_channel(&app).await?;
+    alex_with_channel().await?;
     app.travel(24.hours());
     let next = json!((NOW_MS + 99 * HOUR_MS) / 1000);
     let gone = |overview: &mut Value| overview["machines"][0]["report"]["apps"] = json!({});
@@ -189,7 +188,7 @@ async fn a_machine_says_nothing_about_an_app_that_is_not_its_own(app: Applicatio
 #[laravel::test]
 async fn a_missed_backup_says_when_cron_stopped(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    alex_with_channel(&app).await?;
+    alex_with_channel().await?;
     app.travel(1200.minutes());
     let stopped = |minutes: i64| {
         overview_now(|overview| {
@@ -210,7 +209,7 @@ async fn a_missed_backup_says_when_cron_stopped(app: Application) -> laravel::Re
 #[laravel::test]
 async fn a_critical_app_does_not_wait_for_the_morning(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    let alex = alex_with_channel(&app).await?;
+    let alex = alex_with_channel().await?;
     create!(CriticalApp {
         user_id: alex.id,
         name: "site"
@@ -225,7 +224,7 @@ async fn a_critical_app_does_not_wait_for_the_morning(app: Application) -> larav
 #[laravel::test]
 async fn a_snoozed_problem_is_quiet_until_then(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    let alex = alex_with_channel(&app).await?;
+    let alex = alex_with_channel().await?;
     vault.answer(
         "GET /overview",
         overview_now(|overview| {
@@ -261,7 +260,7 @@ async fn a_snoozed_problem_is_quiet_until_then(app: Application) -> laravel::Res
 #[laravel::test]
 async fn notices_of_the_vault_and_removals_are_told_at_night(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    alex_with_channel(&app).await?;
+    alex_with_channel().await?;
     app.travel(11.hours());
     vault.answer(
         "GET /overview",
@@ -300,7 +299,7 @@ async fn notices_of_the_vault_and_removals_are_told_at_night(app: Application) -
 #[laravel::test]
 async fn many_problems_need_more_messages_and_none_is_lost(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    alex_with_channel(&app).await?;
+    alex_with_channel().await?;
     let answer = overview_now(|overview| {
         let (site, report) = (
             overview["apps"][0].clone(),
@@ -331,7 +330,6 @@ async fn many_problems_need_more_messages_and_none_is_lost(app: Application) -> 
 #[laravel::test]
 async fn an_administrator_without_apps_hears_that_the_disk_is_full(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    app.travel_to(NOW.parse::<Timestamp>()?);
     give_channel(&admin().await?).await?;
     vault.answer(
         "GET /overview",
@@ -356,7 +354,6 @@ fn with_a_copy() -> Application {
 #[laravel::test(app = with_a_copy)]
 async fn an_administrator_hears_that_the_panel_is_not_copied(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    app.travel_to(NOW.parse::<Timestamp>()?);
     give_channel(&admin().await?).await?;
     let old = "Respaldo: 1 thing to look at\npanel: The panel has not been copied for more than a day. Run respaldo-panel panel:copy on the server to see why.";
     assert!(messages().await?.is_empty(), "there is no off-site copy");
@@ -382,7 +379,6 @@ async fn an_administrator_hears_that_the_panel_is_not_copied(app: Application) -
 #[laravel::test]
 async fn an_error_with_one_user_does_not_stop_the_others(app: Application) -> laravel::Result<()> {
     FakeVault::start(&app);
-    app.travel_to(NOW.parse::<Timestamp>()?);
     give_channel(&maria().await?).await?;
     db::query!("UPDATE channels SET address = 'not encrypted'")
         .statement()
@@ -396,7 +392,6 @@ async fn an_error_with_one_user_does_not_stop_the_others(app: Application) -> la
 #[laravel::test]
 async fn only_an_administrator_hears_about_the_offsite_copy(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    app.travel_to(NOW.parse::<Timestamp>()?);
     let (alex, admin) = (alex().await?, admin().await?);
     let two_days = NOW_MS - 48 * HOUR_MS;
     let copy = |last_ms: Value, problem: Value| {
@@ -444,7 +439,7 @@ async fn only_an_administrator_hears_about_the_offsite_copy(app: Application) ->
 #[laravel::test]
 async fn a_vault_that_does_not_answer_solves_nothing(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    alex_with_channel(&app).await?;
+    alex_with_channel().await?;
     let failing =
         overview_now(|overview| overview["machines"][0]["report"]["apps"]["alex.site"]["failures"] = json!(2));
     vault.answer("GET /overview", failing.clone());
@@ -468,7 +463,7 @@ async fn a_vault_that_does_not_answer_solves_nothing(app: Application) -> larave
 #[laravel::test]
 async fn at_night_a_silent_vault_wakes_only_who_has_a_critical_app(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    let alex = alex_with_channel(&app).await?;
+    let alex = alex_with_channel().await?;
     app.travel(12.hours());
     let _sleeps = task::fake_sleep();
     vault.answer_with("GET /overview", 500, "broken");
@@ -485,7 +480,6 @@ async fn at_night_a_silent_vault_wakes_only_who_has_a_critical_app(app: Applicat
 #[laravel::test]
 async fn a_message_that_did_not_arrive_is_sent_again(app: Application) -> laravel::Result<()> {
     FakeVault::start(&app);
-    app.travel_to(NOW.parse::<Timestamp>()?);
     let alex = alex().await?;
     give_channel(&alex).await?;
     let http = fake_services(500);
@@ -503,7 +497,7 @@ async fn a_message_that_did_not_arrive_is_sent_again(app: Application) -> larave
 #[laravel::test]
 async fn a_silent_machine_is_a_problem_after_a_day(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    alex_with_channel(&app).await?;
+    alex_with_channel().await?;
     app.travel(1439.minutes());
     let mut silent = overview();
     silent["machines"][0]["report"]["apps"]["alex.site"]["next"] = Value::Null;
@@ -536,7 +530,7 @@ async fn a_silent_machine_is_a_problem_after_a_day(app: Application) -> laravel:
 #[laravel::test]
 async fn a_summary_comes_every_monday_also_when_all_is_well(app: Application) -> laravel::Result<()> {
     let vault = FakeVault::start(&app);
-    alex_with_channel(&app).await?;
+    alex_with_channel().await?;
     // Monday, 4 January 2027.
     let good = |overview: &mut Value| {
         overview["machines"][0]["report"]["apps"]["alex.site"]["next"] = json!((NOW_MS + 400 * HOUR_MS) / 1000);
@@ -578,7 +572,6 @@ async fn a_summary_comes_every_monday_also_when_all_is_well(app: Application) ->
 #[laravel::test]
 async fn a_closed_user_hears_nothing(app: Application) -> laravel::Result<()> {
     FakeVault::start(&app);
-    app.travel_to(NOW.parse::<Timestamp>()?);
     let mut alex = alex().await?;
     give_channel(&alex).await?;
     update!(alex {
