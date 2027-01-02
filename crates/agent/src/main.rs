@@ -56,7 +56,8 @@ enum Command {
     Link {
         /// Address of the server, such as https://backup.example.com
         server: String,
-        /// A token from the panel, for machines that set themselves up
+        /// A token from the panel, for machines that set themselves up. Other users of a machine can see this option
+        /// while the command runs, but not the variable
         #[arg(long, env = "RESPALDO_TOKEN", hide_env_values = true)]
         token: Option<String>,
         /// Also if this machine is already linked. It gets a new key
@@ -255,7 +256,7 @@ async fn run(args: Args) -> Result<Output> {
         Command::Restore { app, backup, options } => {
             if options.target.is_none() && !options.in_place {
                 anyhow::ensure!(menu::is_possible(), "say where to: --target with a new folder, or --in-place");
-                return menu::restore(&path, &app, backup).await.map(|()| nothing);
+                return menu::restore(&path, &app, backup).await.map(|code| Output { code, ..nothing });
             }
             restore::run(&config()?, &app, backup, &options).await
         }

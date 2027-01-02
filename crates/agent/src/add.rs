@@ -304,10 +304,8 @@ async fn finish(
         let installed = if agreed { cron::install(&config.path, &config.state) } else { Err(anyhow!("not asked for")) };
         cron = if installed.is_ok() { "installed" } else { "missing" };
         if let Err(e) = installed {
-            let line = cron::line(&config.path, &config.state);
-            warn(format!(
-                "Nothing starts the backups by themselves yet ({e:#}). The line for `crontab -e` is:\n{line}"
-            ));
+            let advice = cron::advice(&config.path, &config.state);
+            warn(format!("Nothing starts the backups by themselves yet ({e:#}). {advice}"));
         }
     }
     if result.code == 0 && asking && prompt::yes("Make a backup now?", "yes")? {

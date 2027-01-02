@@ -84,9 +84,9 @@ impl Database {
     /// Reads everything but the data, to see that a dump would work.
     pub async fn check(&self) -> Result<()> {
         if let Self::Sqlite { path } = self {
-            let count = |row: &rusqlite::Row| row.get::<_, i64>(0);
-            open_sqlite(path)?.query_row("SELECT count(*) FROM sqlite_schema", [], count)?;
-            return Ok(());
+            let (database, number) = (open_sqlite(path)?, |row: &rusqlite::Row| row.get::<_, i64>(0));
+            database.query_row("SELECT count(*) FROM sqlite_schema", [], number)?;
+            return not_empty(path, database.query_row("PRAGMA page_count", [], number)?);
         }
         let mut dump = Command::new("env"); // runs the program that `dump` adds
         self.dump(&mut dump, true)?;
@@ -181,6 +181,12 @@ pub fn dump_sqlite(path: &Path, output: impl Write) -> Result<()> {
         output.write_all(row.get_ref(0)?.as_blob()?)?;
         count += 1;
     }
-    ensure!(count > 0, "{} is empty", path.display());
+    not_empty(path, count)?;
     Ok(output.flush()?)
+}
+
+/// SQLite takes an empty file for a new database, but here it is one that got lost.
+fn not_empty(path: &Path, pages: i64) -> Result<()> {
+    ensure!(pages > 0, "{} is empty", path.display());
+    Ok(())
 }

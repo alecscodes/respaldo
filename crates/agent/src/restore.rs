@@ -60,15 +60,17 @@ async fn restore(config: &Config, name: &str, number: Option<u64>, options: &Opt
         "backup {} was uploaded in the browser, so it has no original place. Say where to with --target",
         backup.number
     );
+    let proof = verify(config, name, &backup);
+    let is_ours = proof.is_ok() && backup.machine == config.machine;
     if !options.unverified {
-        verify(config, name, &backup).context("nothing was restored. To restore it anyway, add --unverified")?;
+        proof.context("nothing was restored. To restore it anyway, add --unverified")?;
     }
     let (mut parts, mut changed) = (finish.parts, None);
     let target = match &options.target {
         Some(target) => std::path::absolute(target)?,
         None => {
             if let Some(files) = parts.remove(FILES) {
-                changed = in_place(config, &link, name, &backup, &files, options).await?;
+                changed = in_place(config, &link, name, (&backup, is_ours), &files, options).await?;
             }
             // Only for the databases: they never go where they were.
             free_folder(name, backup.number)?
@@ -234,12 +236,12 @@ fn some(paths: &BTreeSet<PathBuf>) -> String {
 }
 
 /// Returns what was overwritten, and the number of the backup that still has it. Nothing if the backup has nothing
-/// that was asked for.
+/// that was asked for. The backup comes with whether it is proven that this machine made it.
 async fn in_place(
     config: &Config,
     link: &Arc<Link>,
     name: &str,
-    backup: &Backup,
+    (backup, is_ours): (&Backup, bool),
     snapshot: &str,
     options: &Options,
 ) -> Result<Option<(BTreeSet<PathBuf>, Option<u64>)>> {
@@ -247,8 +249,11 @@ async fn in_place(
     let mut places = places(&roots, &options.only);
     let Some(mut overwritten) = try_out(config, link, name, snapshot, &places, false).await? else { return Ok(None) };
     let mut app = config.app(name)?.clone();
-    if backup.machine != config.machine {
-        warn(format!("Another machine made this backup: {}", backup.machine));
+    if !is_ours {
+        warn(format!(
+            "This backup is of another machine, or nothing proves that it is of this one. The server says: {}",
+            backup.machine
+        ));
         let own: Vec<_> = app.paths.iter().flat_map(|path| [Some(path.clone()), path.canonicalize().ok()]).collect();
         let is_own = |root: &&PathBuf| own.iter().flatten().any(|path| root.starts_with(path));
         let others: BTreeSet<_> = roots.iter().filter(|root| !is_own(root)).cloned().collect();
@@ -274,7 +279,10 @@ async fn in_place(
         warn("First a backup of how it is now...");
         // A link leads to another place by now, or the paths of the app were changed.
         app.paths.extend(roots);
-        let made = make(config, name, &app, Some(BEFORE_RESTORE)).await.context("nothing was restored")?;
+        let made = make(config, name, &app, Some(BEFORE_RESTORE)).await.context(
+            "nothing was restored, because first there has to be a backup of how it is now. Without one you can \
+             restore into a new folder with --target",
+        )?;
         let number = made.json["backup"].as_u64().context("the backup has no number")?;
         let (_, finish) = pick_verified(config, link, name, Some(number)).await?;
         let snapshot = finish.parts.get(FILES).context("that backup has no files")?;

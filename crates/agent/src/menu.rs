@@ -60,17 +60,21 @@ pub async fn run(path: &Path) -> Result<()> {
     result.or_else(|e| if e.is::<Quit>() { Ok(()) } else { Err(e) })
 }
 
-/// `respaldo restore site` without saying where to.
-pub async fn restore(path: &Path, app: &str, backup: Option<u64>) -> Result<()> {
+/// `respaldo restore site` without saying where to. Returns the exit code of the restore.
+pub async fn restore(path: &Path, app: &str, backup: Option<u64>) -> Result<u8> {
     let config = config::load(path)?;
     config.app(app)?;
-    Menu::open(path)?.restore(&config, app, backup).await
+    let mut menu = Menu::open(path)?;
+    menu.restore(&config, app, backup).await?;
+    Ok(menu.code)
 }
 
 struct Menu {
     terminal: DefaultTerminal,
     path: PathBuf,
     stop: Stop,
+    /// Of the last command.
+    code: u8,
 }
 
 /// Also after an error.
@@ -159,7 +163,7 @@ fn state(app: &Health) -> String {
 
 impl Menu {
     fn open(path: &Path) -> Result<Self> {
-        Ok(Self { stop: Stop::listen()?, terminal: ratatui::try_init()?, path: path.into() })
+        Ok(Self { stop: Stop::listen()?, terminal: ratatui::try_init()?, path: path.into(), code: 0 })
     }
 
     /// Waits for a key. `Null` when only the size of the terminal changed.
@@ -244,7 +248,8 @@ impl Menu {
     async fn run(&mut self, args: &[&str]) -> Result<()> {
         ratatui::restore();
         say(format!("\nrespaldo {}\n", args.join(" ")));
-        Command::new(&*PROGRAM).arg("--config").arg(&self.path).args(args).status().await?;
+        let status = Command::new(&*PROGRAM).arg("--config").arg(&self.path).args(args).status().await?;
+        self.code = status.code().and_then(|code| code.try_into().ok()).unwrap_or(1);
         let _ = prompt::ask("\nPress Enter to go back to the menu", "");
         self.stop = Stop::listen()?; // Ctrl+C was for the command
         enable_raw_mode()?;

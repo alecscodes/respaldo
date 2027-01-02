@@ -73,7 +73,8 @@ The times are in the time zone of the machine. Without any, an app is only backe
 - If the machine was off, the backup is made when it is back.
 - If a backup fails, it is tried again after 15 minutes, after 1 hour, and then every 3 hours.
 - Apps are backed up one after the other.
-- `cron.log`, next to `respaldo.log`, is empty unless the last start by cron had a problem. That can also be only that the server did not answer, while no backup was due.
+- `cron.log`, next to `respaldo.log`, is empty unless the last start by cron had a problem. That can also be only that the server did not answer, while no backup was due. On macOS earlier problems stay in it, and a timer of systemd writes to the journal instead: `journalctl --user -u respaldo`.
+- A backup that has not ended after a day is stopped and counts as failed. The next one goes on with what has arrived.
 - What happened is in `respaldo.log` in the state folder, `~/.local/state/respaldo` by default.
 
 ## Files
