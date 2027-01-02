@@ -2,3 +2,7 @@
 /.bin
 /tests/e2e/.work
 __pycache__/
+# Of a server that runs from this folder.
+/.env
+/release.pem
+/offsite.key

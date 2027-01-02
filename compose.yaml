@@ -1,0 +1,104 @@
+# The whole server: `./setup.sh https://backup.example.com`, or docs/install.md for the same by hand.
+x-common: &common
+  image: ghcr.io/alecscodes/respaldo:${RESPALDO_VERSION:-latest}
+  restart: unless-stopped
+  init: true
+  read_only: true
+  tmpfs: /tmp
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+x-panel: &panel
+  <<: *common
+  environment: &settings
+    APP_URL: ${RESPALDO_URL:?Set RESPALDO_URL in .env, such as https://backup.example.com}
+    RESPALDO_VAULT_SOCKET: /run/respaldo/panel.sock
+    RESPALDO_COPY_FOLDER: /panel-copy
+    RESPALDO_TRUSTED_PROXIES: ${RESPALDO_NETWORK:-172.31.89}.200
+    RESPALDO_ALLOW_INTERNAL_WEBHOOKS: ${RESPALDO_ALLOW_INTERNAL_WEBHOOKS:-false}
+  volumes:
+    - panel:/panel
+    - panel-copy:/panel-copy
+    - socket:/run/respaldo
+
+services:
+  vault:
+    <<: *common
+    build:
+      context: .
+      secrets: [release_key]
+    entrypoint:
+      - respaldo-vault
+      - --data=/data
+      - --config=/settings/vault.json
+      - --panel=/run/respaldo/panel.sock
+      - --panel-data=/panel-copy
+      - --listen=0.0.0.0:8900
+    environment:
+      # Set by setup.sh when you agree to LICENSE and DISCLAIMER.md.
+      RESPALDO_ACCEPT_TERMS: ${RESPALDO_ACCEPT_TERMS:-no}
+      # Lists of millions of files do not fit into /tmp, which is memory.
+      SQLITE_TMPDIR: /settings
+    volumes:
+      - ${RESPALDO_DATA:-data}:/data
+      - settings:/settings
+      - panel-copy:/panel-copy
+      - socket:/run/respaldo
+    networks: [inside, outside]
+
+  panel:
+    <<: *panel
+    command: [sh, -c, respaldo-panel migrate --force && exec respaldo-panel serve --host=0.0.0.0]
+    healthcheck: { test: [CMD, nc, -z, 127.0.0.1, "8000"], interval: 2s, retries: 30 }
+    networks: [inside, outside]
+    depends_on: [vault]
+
+  # Looks for problems every 5 minutes, and sends the messages.
+  jobs:
+    <<: *panel
+    command: [respaldo-panel, schedule:work]
+    networks: [inside, outside]
+    depends_on: { panel: { condition: service_healthy } }
+
+  # The only door. It brings its own certificate for HTTPS.
+  web:
+    <<: *common
+    command: [caddy, run, --config=/etc/caddy/Caddyfile]
+    environment:
+      RESPALDO_URL: ${RESPALDO_URL}
+      RESPALDO_SITE: ${RESPALDO_SITE:-${RESPALDO_URL}}
+      RESPALDO_PROXIES: ${RESPALDO_PROXIES:-127.0.0.1/32}
+      XDG_DATA_HOME: /certificates
+    ports:
+      - ${RESPALDO_HTTP:-80}:80
+      - ${RESPALDO_HTTPS:-443}:443
+      - ${RESPALDO_HTTPS:-443}:443/udp
+    volumes:
+      - certificates:/certificates
+    networks:
+      inside: { ipv4_address: "${RESPALDO_NETWORK:-172.31.89}.200" }
+      door:
+    depends_on: { panel: { condition: service_healthy } }
+
+networks:
+  # Between the services. The panel believes the web service, which always ends in .200, who the visitor is.
+  inside:
+    internal: true
+    ipam: { config: [{ subnet: "${RESPALDO_NETWORK:-172.31.89}.0/24", ip_range: "${RESPALDO_NETWORK:-172.31.89}.0/25" }] }
+  outside:
+  door:
+
+volumes:
+  data:
+  settings:
+  panel:
+  panel-copy:
+  socket:
+  certificates:
+
+secrets:
+  # Signs the programs for your machines when you build the image yourself. The server never sees it.
+  release_key: { file: ./release.pem }

@@ -2,8 +2,7 @@
 
 Shows what the vault has, and lets people with an account change it: apps, machines, schedules, retention, limits, files, uploads, notifications and the off-site copy. It only speaks to the vault, through [its socket](../docs/panel-socket.md).
 
-> [!WARNING]
-> **Early development.** There is no installer yet.
+[Install](../docs/install.md) sets it up together with everything else. This page is for running it without Docker, and for working on it.
 
 ## Run it
 

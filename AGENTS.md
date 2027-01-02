@@ -1,6 +1,6 @@
 # Working on Respaldo
 
-Self-hosted backups: `crates/agent` (the `respaldo` command), `crates/vault` (storage), `crates/protocol` (shared, signed requests). The panel comes later, in `panel/`, and only uses the [socket of the vault](docs/panel-socket.md). Read `docs/architecture.md` before you change how the parts talk to each other.
+Self-hosted backups: `crates/agent` (the `respaldo` command), `crates/vault` (storage), `crates/protocol` (shared, signed requests). The web panel is a project of its own in `panel/`, with its own [rules](panel/AGENTS.md), and only uses the [socket of the vault](docs/panel-socket.md). `compose.yaml`, `Dockerfile` and `deploy/` make a server of them. Read `docs/architecture.md` before you change how the parts talk to each other.
 
 ## Rules
 
@@ -27,6 +27,12 @@ The end-to-end scenarios need root for the test bench only, a static build and r
 
 ```bash
 tests/e2e/build.sh && sudo tests/e2e/run.py
+```
+
+The whole installation, with Docker and the ports 80 and 443:
+
+```bash
+tests/e2e/server.sh
 ```
 
 `sudo tests/e2e/run.py attack` runs one scenario. A change to the protocol, the vault or the agent needs a scenario that fails without it.

@@ -22,7 +22,7 @@ libc.workspace = true
 rand_core.workspace = true
 percent-encoding = "2"
 ratatui.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots"] }
 respaldo-protocol.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

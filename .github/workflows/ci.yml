@@ -83,3 +83,27 @@ jobs:
       - run: cargo build --locked
       - run: npm install --global playwright@1.63.0 && playwright install --with-deps chromium
       - run: NODE_PATH="$(npm root -g)" RESPALDO_PANEL="$PWD/target/debug/respaldo-panel" node tests/browser/run.cjs
+  # What CI cannot do with containers: the program has to work on a Mac too.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: scripts/get-restic.sh
+      - run: cargo clippy --all-targets --locked --package respaldo -- -D warnings
+      - run: cargo test --locked --package respaldo --package respaldo-protocol
+  # The whole installation with Docker, as in docs/install.md.
+  server:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: tests/e2e/server.sh

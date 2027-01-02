@@ -21,7 +21,7 @@ use anyhow::{Context, bail, ensure};
 use auth::Caller;
 use axum::{
     Json, Router,
-    body::Body,
+    body::BodyDataStream,
     extract::{Request, State},
     http::{Method, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
@@ -179,9 +179,12 @@ fn io(e: std::io::Error) -> Fail {
 async fn handle(State(vault): State<Arc<Vault>>, request: Request) -> Response {
     vault.require_same_folder();
     let (parts, body) = request.into_parts();
+    let mut body = body.into_data_stream();
     // On its own task, because a machine that hangs up must not stop the vault between two steps.
     let answer = tokio::spawn(async move {
-        route(&vault, &parts, body).await.unwrap_or_else(|(code, why)| {
+        let answer = route(&vault, &parts, &mut body).await;
+        store::skip(&mut body).await;
+        answer.unwrap_or_else(|(code, why)| {
             if code == StatusCode::FORBIDDEN {
                 // Without the ticket of a browser.
                 let shown = if parts.uri.path().starts_with("/-/") { 3 } else { usize::MAX };
@@ -194,7 +197,7 @@ async fn handle(State(vault): State<Arc<Vault>>, request: Request) -> Response {
     answer.await.expect("the task does not panic")
 }
 
-async fn route(vault: &Arc<Vault>, request: &Parts, body: Body) -> Res<Response> {
+async fn route(vault: &Arc<Vault>, request: &Parts, body: &mut BodyDataStream) -> Res<Response> {
     let parts: Vec<&str> = request.uri.path().split('/').filter(|p| !p.is_empty()).collect();
     let (app, rest) = parts.split_first().ok_or(BAD_PATH)?;
     if *app == "-" {
@@ -302,7 +305,7 @@ async fn route(vault: &Arc<Vault>, request: &Parts, body: Body) -> Res<Response>
 }
 
 /// What is not about one app. No app has the name `-`.
-async fn route_machine(vault: &Arc<Vault>, request: &Parts, rest: &[&str], body: Body) -> Res<Response> {
+async fn route_machine(vault: &Arc<Vault>, request: &Parts, rest: &[&str], body: &mut BodyDataStream) -> Res<Response> {
     match (&request.method, rest) {
         (&Method::POST, ["link"]) => {
             let caller = auth::check_guest(vault, request)?;

@@ -1,0 +1,126 @@
+# A tag such as v1.2.3 makes a release: the programs for every platform, signed, and the image of the server.
+# docs/releases.md says which key it needs.
+name: release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+permissions:
+  contents: read
+env:
+  IMAGE: ghcr.io/alecscodes/respaldo
+jobs:
+  programs:
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, platform: linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, platform: linux-aarch64 }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin, platform: macos-x86_64 }
+          - { runner: macos-15, target: aarch64-apple-darwin, platform: macos-aarch64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml # the tag and the programs have one version
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq musl-tools
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - run: scripts/get-restic.sh
+      - run: cargo build --release --locked --package respaldo --features embedded-restic --target ${{ matrix.target }}
+        env:
+          RESPALDO_RESTIC: ${{ github.workspace }}/.bin/restic
+          RESPALDO_RELEASE_KEY: ${{ vars.RESPALDO_RELEASE_KEY }}
+      - run: mv target/${{ matrix.target }}/release/respaldo respaldo-${{ matrix.platform }}
+      - run: ./respaldo-${{ matrix.platform }} --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: respaldo-${{ matrix.platform }}
+          path: respaldo-${{ matrix.platform }}
+          retention-days: 3
+
+  # The only job that sees the private key.
+  sign:
+    needs: programs
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: respaldo-*
+          path: programs
+          merge-multiple: true
+      - run: |
+          printf '%s\n' "$KEY" >"$RUNNER_TEMP/release.pem"
+          [ "$(scripts/sign-release.sh "$RUNNER_TEMP/release.pem")" = "$RESPALDO_RELEASE_KEY" ] # what the programs believe
+          scripts/sign-release.sh "$RUNNER_TEMP/release.pem" programs release
+        env:
+          KEY: ${{ secrets.RELEASE_KEY }}
+          RESPALDO_RELEASE_KEY: ${{ vars.RESPALDO_RELEASE_KEY }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release
+          retention-days: 3
+
+  image:
+    needs: sign
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        env:
+          TOKEN: ${{ github.token }}
+      - run: docker buildx create --use
+      - run: |
+          docker buildx build --provenance=mode=max --sbom=true --metadata-file built.json \
+              --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" .
+          jq -r '."containerimage.digest"' built.json >"digest-$RUNNER_ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.runner }}
+          path: digest-*
+          retention-days: 3
+
+  publish:
+    needs: image
+    permissions:
+      contents: write
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      # Machines do not take a version that has changed.
+      - run: "! gh release view \"$GITHUB_REF_NAME\" --repo \"$GITHUB_REPOSITORY\""
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: |
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          newest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[].name' | grep -xE 'v[0-9]+(\.[0-9]+){2}' | sort -V | tail -n 1)
+          latest=$([ "$newest" != "$GITHUB_REF_NAME" ] || echo "--tag $IMAGE:latest")
+          images=$(sed "s|^|$IMAGE@|" digest-*/digest-*)
+          # shellcheck disable=SC2086 # one word for each image, and two or none for the name
+          docker buildx imagetools create --tag "$IMAGE:${GITHUB_REF_NAME#v}" $latest $images
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+              release/download/manifest.json release/download/manifest.sig release/download/"${GITHUB_REF_NAME#v}"/*
+        env:
+          GH_TOKEN: ${{ github.token }}

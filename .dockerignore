@@ -1,0 +1,11 @@
+**/target
+**/node_modules
+**/.env
+**/__pycache__
+.git
+.bin
+panel/public/build
+panel/storage
+release.pem
+offsite.key
+programs
