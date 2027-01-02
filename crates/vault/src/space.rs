@@ -3,7 +3,7 @@
 use crate::{Res, Vault, io, registry::Held, runs::restic, store};
 use anyhow::{Context, anyhow};
 use axum::http::StatusCode;
-use respaldo_protocol::{Disk, account, size};
+use respaldo_protocol::{Disk, MAX_BODY, account, size};
 use serde::{Deserialize, Serialize};
 
 const MB: u64 = 1 << 20;
@@ -113,9 +113,12 @@ pub fn require_reserve(vault: &Vault) -> Res<()> {
 pub fn require_account(vault: &Vault, app: &str) -> Res<()> {
     let config = vault.settings.now();
     let Some(limit) = account(app).and_then(|name| config.accounts.get(name)) else { return Ok(()) };
+    let is_theirs = |id: &str| account(id) == account(app);
+    let arriving = vault.arriving.lock().expect("arriving");
+    let arriving: u64 = arriving.iter().filter(|(id, _)| is_theirs(id)).map(|(_, size)| size).sum();
     let spaces = vault.spaces.lock().expect("spaces");
-    let used: u64 = spaces.iter().filter(|(id, _)| account(id) == account(app)).map(|(_, space)| space.used).sum();
-    if used > limit.saturating_mul(MB) {
+    let used: u64 = spaces.iter().filter(|(id, _)| is_theirs(id)).map(|(_, space)| space.used).sum();
+    if used + arriving > limit.saturating_mul(MB) {
         return Err((StatusCode::INSUFFICIENT_STORAGE, "this account uses more space than the server allows"));
     }
     Ok(())
@@ -124,7 +127,34 @@ pub fn require_account(vault: &Vault, app: &str) -> Res<()> {
 /// Counts new data until the space is measured again.
 pub fn grew(vault: &Vault, app: &str, size: u64) {
     if let Some(space) = vault.spaces.lock().expect("spaces").get_mut(app) {
-        space.used += size;
+        space.used = space.used.saturating_add(size);
+    }
+}
+
+/// Data that is on its way. It counts from the start, otherwise many files at once could fill the disk beyond the limit
+/// of the account. Not in [`Space`], because that is measured again meanwhile.
+pub struct Arriving<'a> {
+    vault: &'a Vault,
+    app: &'a str,
+    size: u64,
+}
+
+impl<'a> Arriving<'a> {
+    pub fn new(vault: &'a Vault, app: &'a str, size: u64) -> Res<Self> {
+        if size > MAX_BODY as u64 {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "too large"));
+        }
+        *vault.arriving.lock().expect("arriving").entry(app.into()).or_default() += size;
+        Ok(Self { vault, app, size })
+    }
+}
+
+/// Also when the connection is lost.
+impl Drop for Arriving<'_> {
+    fn drop(&mut self) {
+        if let Some(size) = self.vault.arriving.lock().expect("arriving").get_mut(self.app) {
+            *size -= self.size;
+        }
     }
 }
 

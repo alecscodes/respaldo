@@ -90,6 +90,8 @@
     :focus-visible {
         outline: 3px solid var(--color-ink);
         outline-offset: 2px;
+        /* On both sides of the line, because around a block of solid colour the page can be as dark as the line. */
+        box-shadow: 0 0 0 7px var(--color-page);
     }
 
     @media (prefers-reduced-motion: reduce) {

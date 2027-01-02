@@ -26,7 +26,13 @@ use respaldo_protocol::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::DirBuilderExt, path, sync::Arc, time::UNIX_EPOCH};
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path,
+    sync::{Arc, atomic::Ordering},
+    time::UNIX_EPOCH,
+};
 use tokio::net::UnixListener;
 
 type Shared = State<Arc<Vault>>;
@@ -125,7 +131,7 @@ async fn overview(State(vault): Shared, Query(filter): Query<Filter>) -> Res<Jso
     }
     let disk = Disk::of(&vault.data).map_err(io)?;
     Ok(Json(json!({
-        "version": env!("CARGO_PKG_VERSION"), "server": public(&vault.settings.key), "started_ms": vault.started,
+        "version": env!("CARGO_PKG_VERSION"), "server": public(&vault.settings.key), "started_ms": vault.started.load(Ordering::Relaxed),
         "disk": { "free": disk.free, "total": disk.total, "reserve": space::reserve(&vault, &disk) },
         "offsite": vault.offsite.status(), "retention": config.retention, "accounts": config.accounts, "apps": apps, "machines": machines,
     })))

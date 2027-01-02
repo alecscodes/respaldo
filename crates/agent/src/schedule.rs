@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
-use tokio::process::Command;
+use tokio::{process::Command, time::timeout};
 
 const MINUTE: u64 = 60;
 /// How long to wait after the first, the second and every other failure.
@@ -131,9 +131,18 @@ pub fn next(config: &Config, name: &str, app: &App) -> Option<u64> {
     moments(&app.at, delay(config, name), now()).filter(|moment| *moment > now()).min()
 }
 
-/// True while cron makes backups. One that has not ended after a day hangs, and then nothing is an excuse.
+/// How long a backup may take. After that it hangs, and it must not keep all the others from being made.
+const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Runs a program to its end, and returns its exit code. Nothing if it was killed, also because the time was up.
+async fn run(command: &mut Command, longest: Duration) -> Result<Option<i32>> {
+    let status = timeout(longest, command.kill_on_drop(true).status()).await;
+    Ok(status.ok().transpose()?.and_then(|status| status.code()))
+}
+
+/// True while cron makes backups.
 pub fn is_running(config: &Config) -> bool {
-    let recent = |app| State::load(config, app).tried + 24 * 60 * MINUTE > now();
+    let recent = |app| State::load(config, app).tried + LONGEST.as_secs() > now();
     File::open(tick_path(config)).is_ok_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)))
         && config.apps.keys().any(|app| recent(app))
 }
@@ -163,10 +172,7 @@ fn last_tick(config: &Config) -> Option<Duration> {
 /// Says what to do when cron does not start `respaldo tick`. The times of the panel only arrive with it.
 pub fn check_cron(config: &Config) -> Result<()> {
     if last_tick(config).is_none_or(|passed| passed > Duration::from_secs(15 * 60)) {
-        bail!(
-            "it did not in the last 15 minutes. Run `crontab -e` and add this line:\n{}",
-            cron::line(&config.path, &config.state)
-        );
+        bail!("it did not in the last 15 minutes. {}", cron::advice(&config.path, &config.state));
     }
     Ok(())
 }
@@ -248,9 +254,10 @@ pub async fn tick(mut config: Config) -> Result<()> {
         let log = log(config, name)?;
         let mut backup = Command::new(&*PROGRAM);
         backup.arg("--config").arg(&config.path).args(["now", name]).stdin(std::process::Stdio::null());
-        let status = backup.stdout(log.try_clone()?).stderr(log).status().await?;
-        crashed |= !matches!(status.code(), Some(0 | 1 | 3));
-        if !matches!(status.code(), Some(0 | 3)) {
+        // One that is stopped goes on next time with what has arrived.
+        let code = run(backup.stdout(log.try_clone()?).stderr(log), LONGEST).await?;
+        crashed |= !matches!(code, Some(0 | 1 | 3));
+        if !matches!(code, Some(0 | 3)) {
             write(&State::path(config, name), &State { running: false, ..state });
             failed.push(name.as_str());
         }
@@ -279,11 +286,35 @@ pub fn log(config: &Config, text: &str) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     const HOUR: u64 = 60 * MINUTE;
 
     fn at(times: &[&str]) -> Vec<Clock> {
         times.iter().map(|time| Clock::try_from(time.to_string()).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_program_that_hangs_is_killed() {
+        let _alone = crate::restic::STARTING.lock().unwrap();
+        let wait = |mut command, longest| {
+            tokio::runtime::Runtime::new().unwrap().block_on(run(&mut command, longest)).unwrap()
+        };
+        let program = |text| {
+            let mut command = Command::new("sh");
+            command.args(["-c", text]);
+            command
+        };
+        let long = Duration::from_secs(60);
+        assert_eq!(wait(program("exit 3"), long), Some(3));
+        let started = Instant::now();
+        let (mut output, input) = std::io::pipe().unwrap();
+        let mut hangs = program("exec sleep 60");
+        hangs.stdout(input);
+        assert_eq!(wait(hangs, Duration::from_millis(50)), None);
+        // This ends when nobody can write any more.
+        std::io::copy(&mut output, &mut std::io::sink()).unwrap();
+        assert!(started.elapsed() < long);
     }
 
     #[test]

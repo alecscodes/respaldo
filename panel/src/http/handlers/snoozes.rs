@@ -2,10 +2,10 @@ use laravel::auth::Authenticated;
 use laravel::model::update;
 use laravel::prelude::*;
 
-use crate::actions::open_problem;
+use crate::actions::{find_problems, open_problem};
 use crate::http::handlers::back_with;
 use crate::models::{AuditEntry, ProblemKind, User};
-use crate::problems;
+use crate::problems::Finding;
 use crate::services::vault::{Vault, short_name};
 
 #[laravel::input]
@@ -25,8 +25,8 @@ pub async fn store(
     Valid(form): Valid<Snooze>,
 ) -> laravel::Result<Redirect> {
     let now = laravel::now();
-    let findings = problems::find(&vault.account(&user).overview().await?, &user, now.timestamp());
-    let is_same = |finding: &problems::Finding| finding.kind == form.kind && finding.about == form.about;
+    let findings = find_problems(&vault.overview_for(&user).await?, &user, now.timestamp()).await?;
+    let is_same = |finding: &Finding| finding.kind == form.kind && finding.about == form.about;
     laravel::abort_unless(findings.iter().any(is_same), 404)?;
     let mut problem = open_problem(&user, form.kind, &form.about).await?;
     update!(problem {

@@ -21,15 +21,17 @@ export type OpenUpload = {
 };
 
 type FileFacts = { path: string; size: number; time_ms: number };
-type Status = { piece_size: number; first: number; here: number[]; problem: string | null } | { backup: number };
+type Status =
+    | { piece_size: number; first: number; until: number; here: number[]; problem: string | null }
+    | { backup: number };
 type Piece = { number: number; file: File; from: number; to: number };
 
 export type Sending = {
     id: string;
     label: string;
     size: number;
-    /** `checking` is after the last piece, while the vault saves them. */
-    state: 'sending' | 'checking' | 'paused' | 'stopped' | 'done';
+    /** The vault saves what it has: when `waiting` it then takes more, and when `checking` that was all. */
+    state: 'sending' | 'waiting' | 'checking' | 'paused' | 'stopped' | 'done';
     sent: number;
     secondsLeft?: number;
     /** Why it waits or has stopped. */
@@ -102,7 +104,8 @@ class Upload {
 
     /** Asks what is missing and sends it, until the vault has made a backup of it. */
     async #sendAll(signal: AbortSignal): Promise<number> {
-        for (let wait = FIRST_WAIT_MS; ; wait = Math.min(wait * 2, LONGEST_WAIT_MS)) {
+        let wait = FIRST_WAIT_MS;
+        for (;;) {
             const status = await this.#withTicket(signal, (ticket) => ask<Status>(ticket, { signal }));
             if ('backup' in status) return status.backup;
             const pieces = piecesOf(this.#files, status.piece_size);
@@ -110,17 +113,20 @@ class Upload {
             const isThere = ({ number }: Piece) => number < status.first || here.has(number);
             const missing = pieces.filter((piece) => !isThere(piece));
             this.#saved = pieces.filter(isThere).reduce((sum, { from, to }) => sum + to - from, 0);
-            if (missing.length > 0) {
-                await this.#sendPieces(missing, signal);
+            const wanted = missing.filter(({ number }) => number < status.until);
+            if (wanted.length > 0) {
+                await this.#sendPieces(wanted, signal);
                 wait = FIRST_WAIT_MS;
+                continue;
             }
             this.#tell({
-                state: 'checking',
+                state: missing.length > 0 ? 'waiting' : 'checking',
                 sent: this.#saved,
                 problem: status.problem ?? undefined,
                 secondsLeft: undefined,
             });
             await sleep(wait, signal);
+            wait = Math.min(wait * 2, LONGEST_WAIT_MS);
         }
     }
 
@@ -170,6 +176,9 @@ class Upload {
                     this.#moving.set(number, Math.min(loaded, data.byteLength));
                     tell();
                 },
+            }).catch((error: Problem) => {
+                // After a lost answer the upload can be complete already. The next question to the vault tells.
+                if (error.status !== 404) throw error;
             }),
         );
     }
@@ -230,7 +239,7 @@ const warn = (event: BeforeUnloadEvent) => event.preventDefault();
 
 const changed = () => {
     shown = uploads.map(({ facts }) => facts);
-    const isBusy = shown.some(({ state }) => state === 'sending');
+    const isBusy = shown.some(({ state }) => state === 'sending' || state === 'waiting');
     // A browser asks before it closes the page, for as long as there is a listener.
     if (isBusy) window.addEventListener('beforeunload', warn);
     else window.removeEventListener('beforeunload', warn);

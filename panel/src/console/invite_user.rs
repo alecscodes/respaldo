@@ -2,7 +2,7 @@ use laravel::console::{Console, command};
 use laravel::model::create;
 
 use crate::actions::{address_of, invite};
-use crate::models::{AuditEntry, User};
+use crate::models::{AuditEntry, CONSOLE, User};
 
 /// Print a link with which one person can make an account.
 #[command("user:invite")]
@@ -18,7 +18,7 @@ async fn invite_user(
     let invitation = invite(None).await?;
     create!(AuditEntry {
         account: &name,
-        actor: "server",
+        actor: CONSOLE,
         text: format!("Made an invitation for {name} on the server."),
         created_at: laravel::now(),
     })

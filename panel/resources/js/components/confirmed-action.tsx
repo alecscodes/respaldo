@@ -18,22 +18,28 @@ type Props = {
     children: ReactNode;
 };
 
+/** So late before the end, or with a clock that is so wrong, the password is asked for again. */
+const MARGIN_MS = 60_000;
+
 /** Asks for the password and a code first, if that was not done in the last 10 minutes. The server checks it again. */
 export function ConfirmedAction({ title, button, method, action, saveAs, data = {}, onClose, children }: Props) {
-    const { isConfirmed, errors } = usePage().props;
+    const { confirmedUntil } = usePage().props;
+    const isConfirmed = () => Date.parse(confirmedUntil ?? '') - MARGIN_MS > Date.now();
+    const [isAsking, setIsAsking] = useState(!isConfirmed());
     const confirmation = useHttp({ password: '', code: '' });
     const [isRunning, setIsRunning] = useState(false);
-    const [failure, setFailure] = useState<string>();
+    const [failures, setFailures] = useState<string[]>([]);
 
     const save = async (name: string) => {
         setIsRunning(true);
-        setFailure(undefined);
+        setFailures([]);
         try {
             await saveText(action, name);
             onClose();
         } catch (error) {
-            // With 423 the password was given too long ago, and the page asks for it after the reload.
-            if ((error as Problem).status !== 423) setFailure((error as Problem).message);
+            // With 423 the password was given too long ago.
+            if ((error as Problem).status === 423) setIsAsking(true);
+            else setFailures([(error as Problem).message]);
         }
         setIsRunning(false);
         router.reload();
@@ -49,16 +55,23 @@ export function ConfirmedAction({ title, button, method, action, saveAs, data = 
             onStart: () => setIsRunning(true),
             onFinish: () => setIsRunning(false),
             onSuccess: onClose,
+            onError: (errors) => setFailures(Object.values(errors)),
         });
     };
 
     const submit = (event: SubmitEvent) => {
         event.preventDefault();
-        if (isConfirmed) return run();
+        if (!isAsking) {
+            if (isConfirmed()) return run();
+            return setIsAsking(true); // the panel was open for too long
+        }
         const explain = (problem: string) => confirmation.setError('password', problem);
         void confirmation
             .post('/confirm', {
-                onSuccess: run,
+                onSuccess: () => {
+                    setIsAsking(false);
+                    run();
+                },
                 onHttpException: ({ status }) =>
                     explain(
                         status === 429 ? 'Too many tries. Wait a minute.' : 'This did not work. Load the page again.',
@@ -72,16 +85,16 @@ export function ConfirmedAction({ title, button, method, action, saveAs, data = 
         <SidePanel title={title} onClose={onClose}>
             <form onSubmit={submit} className="grid gap-4">
                 {children}
-                {Object.values(errors).map((error) => (
-                    <FieldError key={error}>{error}</FieldError>
+                {failures.map((failure) => (
+                    <FieldError key={failure}>{failure}</FieldError>
                 ))}
-                <FieldError>{failure}</FieldError>
-                {!isConfirmed && (
+                {isAsking && (
                     <>
                         <p className="border-t-2 border-soft pt-4">This needs your password and a code again.</p>
                         <Field
                             label="Password"
                             type="password"
+                            autoFocus
                             autoComplete="current-password"
                             required
                             value={confirmation.data.password}
@@ -90,7 +103,7 @@ export function ConfirmedAction({ title, button, method, action, saveAs, data = 
                         />
                         <Field
                             label="Code from your app"
-                            hint="Or one of your recovery codes."
+                            hint="Each code works once: if you just used it, wait for the next. Or one of your recovery codes."
                             autoComplete="one-time-code"
                             required
                             value={confirmation.data.code}

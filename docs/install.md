@@ -4,7 +4,7 @@ You need a server with [Docker](https://docs.docker.com/engine/install/) and Com
 
 | Where | What it needs | Who says what is missing |
 |---|---|---|
-| The server | Docker with Compose 2.1.1 or newer, and the ports 80 and 443 free, or a proxy of your own (see `.env.example`) | `./setup.sh`, before it changes anything |
+| The server | Docker with Compose 2.17 or newer, and the ports 80 and 443 free, or a proxy of your own (see `.env.example`) | `./setup.sh`, before it changes anything |
 | The server, only when it builds the image | 4 GB of memory, 10 GB of disk, `openssl` 1.1.1 or newer | `./setup.sh`, before it builds |
 | A machine | Linux or macOS, and `curl` or `wget`. No root, and nothing else: restic is inside | the installation |
 | A machine with a MySQL or PostgreSQL database | `mysqldump`, `mariadb-dump` or `pg_dump`. SQLite needs nothing | `respaldo add` and `respaldo doctor` |
@@ -88,6 +88,12 @@ Then use `/copy/respaldo` as the place.
 git pull && ./setup.sh
 ```
 
+This goes to the newest state of the project. To stay with releases, take the newest one instead:
+
+```bash
+git fetch --tags && git checkout "$(git tag --list 'v*' --sort=-version:refname | head -n 1)" && ./setup.sh
+```
+
 If the image was built here, `setup.sh` made a file `release.pem`: the key that signs the programs for your machines. Keep a copy of it with the recovery kit. Machines take no update that is signed with another one.
 
 The programs on your machines update themselves within a day, after they checked the signature. Data stays as it is. Go back to an earlier version with `RESPALDO_VERSION=1.2.3` in `.env`.
@@ -99,7 +105,7 @@ The programs on your machines update themselves within a day, after they checked
 | What the server says | `docker compose logs --tail 100` |
 | The code for the first account again | `docker compose exec panel respaldo-panel setup:code` |
 | You forgot your password or lost your second factor | `docker compose exec panel respaldo-panel user:reset <name>` |
-| Delete a backup at once, and not after 7 days | `docker compose exec vault owner POST alex.site/12/delete` |
+| Delete a backup at once, and not after 7 days | `docker compose exec vault owner POST alex.site/12/trash`, and then the same with `/delete` |
 | Check the connection of a machine | `respaldo doctor` on that machine |
 
 What else the owner can do on the server is in [the socket for the panel](panel-socket.md).
@@ -115,3 +121,5 @@ This deletes all backups on this server:
 ```bash
 docker compose down --volumes
 ```
+
+If you chose a folder with `RESPALDO_DATA`, Docker leaves it alone, so delete that yourself.

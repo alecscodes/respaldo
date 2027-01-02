@@ -5,7 +5,10 @@ use axum::http::{StatusCode, request::Parts};
 use respaldo_protocol::{H_BODY, H_MACHINE, H_NONCE, H_SIGNATURE, H_TIME, Signed, WINDOW_MS, now_ms};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub struct Caller {
@@ -84,7 +87,7 @@ fn signed<'a>(vault: &Vault, request: &'a Parts, public: impl FnOnce(&'a str) ->
     }
     // One-time numbers live in memory, so nothing signed before the start can be trusted. The real
     // agent signs again when it sees this code. Someone who copied the request cannot.
-    if time_ms < vault.started {
+    if time_ms < began(&vault.started, now) {
         return Err((StatusCode::TOO_EARLY, "sign again"));
     }
     Ok(Caller {
@@ -96,9 +99,22 @@ fn signed<'a>(vault: &Vault, request: &'a Parts, public: impl FnOnce(&'a str) ->
     })
 }
 
+/// When the vault began. If its clock was fast then and is right now, nobody has to wait until that time has come.
+fn began(started: &AtomicU64, now: u64) -> u64 {
+    started.fetch_min(now, Ordering::Relaxed).min(now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clock_that_was_fast_at_the_start_keeps_nobody_out() {
+        let started = AtomicU64::new(100);
+        assert_eq!(began(&started, 105), 100);
+        assert_eq!(began(&started, 40), 40, "the clock was set back");
+        assert_eq!(began(&started, 50), 40, "and what was signed before that stays refused");
+    }
 
     #[test]
     fn a_number_works_once_per_machine() {

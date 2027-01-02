@@ -85,15 +85,22 @@ pub fn lock(config: &Config, name: &str) -> Result<File> {
 
 /// Adds an app to the server, or gets the password of one that is already there. Doing it again changes nothing.
 pub async fn init(config: &Config, name: &str) -> Result<()> {
+    prepare(config, name, true).await
+}
+
+/// With `trusts`, this machine also accepts backups of the others that the server knows now.
+async fn prepare(config: &Config, name: &str, trusts: bool) -> Result<()> {
     let app = config.known_or_archives(name)?;
     let _lock = lock(config, name)?;
     let (link, id) = (Link::new(config)?, config.id(name));
     let new = link.create(&id).await?;
     let Access { password, trust } = link.access(&id).await?;
+    if trusts {
+        let mut identity = Identity::load(&config.path)?.context("this machine is not linked any more")?;
+        trust.iter().for_each(|(machine, keys)| keys.iter().for_each(|key| identity.trust(machine, key)));
+        identity.save(&config.path)?;
+    }
     write_private(&app.password_file, &password)?;
-    let mut identity = Identity::load(&config.path)?.context("this machine is not linked any more")?;
-    trust.iter().for_each(|(machine, keys)| keys.iter().for_each(|key| identity.trust(machine, key)));
-    identity.save(&config.path)?;
     if new {
         let app = config.app(name)?;
         let (socket, mut stop) = (Socket::open(link, &config.state)?, Stop::listen()?);
@@ -123,7 +130,8 @@ pub async fn upload(config: &Config, paths: &[PathBuf], label: Option<&str>) -> 
     let name = app.paths[0].file_name().unwrap_or_default().to_string_lossy();
     let name: String = name.replace(|c: char| c == ',' || c.is_control(), " ").chars().take(100).collect();
     let label = label.or(Some(name.as_str()).filter(|name| !name.is_empty()));
-    init(config, ARCHIVES).await?;
+    // The keys of other machines only the first time. The rest always, because that one may have been cut short.
+    prepare(config, ARCHIVES, !app.password_file.exists()).await?;
     let _lock = lock(config, ARCHIVES)?;
     let mut output = make(config, ARCHIVES, &app, label).await?;
     let number = output.json["backup"].as_u64().context("the backup has no number")?;

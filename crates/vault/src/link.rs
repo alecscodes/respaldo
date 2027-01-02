@@ -100,10 +100,10 @@ impl Links {
         token
     }
 
-    fn use_token(&self, token: &str) -> Res<Welcome> {
+    fn use_token(&self, token: &str) -> Res<(Welcome, Instant)> {
         const BAD: Fail = (StatusCode::FORBIDDEN, "this token does not exist, was already used, or is too old");
-        let (welcome, since) = self.tokens.lock().expect("tokens").remove(&sha256_hex(token.as_bytes())).ok_or(BAD)?;
-        (since.elapsed() < TOKEN_PATIENCE).then_some(welcome).ok_or(BAD)
+        let token = self.tokens.lock().expect("tokens").remove(&sha256_hex(token.as_bytes())).ok_or(BAD)?;
+        (token.1.elapsed() < TOKEN_PATIENCE).then_some(token).ok_or(BAD)
     }
 }
 
@@ -134,7 +134,15 @@ pub async fn hello(vault: &Vault, public: &str, hello: Hello, address: &str) -> 
     }
     match &hello.token {
         None => vault.links.greet(public, hello, address),
-        Some(token) => let_in(vault, public, vault.links.use_token(token)?).await.map(Greeting::Linked),
+        Some(token) => {
+            let (welcome, since) = vault.links.use_token(token)?;
+            let greeting = let_in(vault, public, welcome.clone()).await.map(Greeting::Linked);
+            if greeting.is_err() && linked(vault, public).is_none() {
+                // It was not used after all, so the machine can try again.
+                vault.links.tokens.lock().expect("tokens").insert(sha256_hex(token.as_bytes()), (welcome, since));
+            }
+            greeting
+        }
     }
 }
 

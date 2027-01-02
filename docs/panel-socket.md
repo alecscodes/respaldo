@@ -10,7 +10,7 @@ A good answer is `200`. Any other one has a sentence in English as its body, whi
 | `PUT /accounts/alex` | `50000` or `null` | How many MB the apps of an account may use together. Above it, new backups are refused |
 | `GET /links/BCDF2345` | | The machine that shows this code: `name`, `system`, `address`, `fingerprint`. `404` if the code is wrong or older than 10 minutes |
 | `POST /links/BCDF2345` | `{"machine": "alex.web-1", "apps": ["alex.site"]}` | Lets it in. A machine that already has this name gets the new key, and its old one stops working |
-| `POST /tokens` | the same | Answers with a `token` for `respaldo link --token`. It works once, for an hour |
+| `POST /tokens` | the same | Answers with a `token` for `RESPALDO_TOKEN=... respaldo link`. It works once, for an hour |
 | `PUT /machines/alex.web-1` | `["alex.site"]` | The apps that a machine may use |
 | `DELETE /machines/alex.web-1` | | It can do nothing any more. Its backups stay |
 | `GET /alex.site` | | All its backups, oldest first |
@@ -57,7 +57,7 @@ The browser then talks to the vault itself, with the ticket:
 
 | Request | What it does |
 |---|---|
-| `GET /-/uploads/<ticket>` | `piece_size`, `first` (all pieces before it are saved), `here` (later ones that have arrived too) and `problem`. When the upload is complete, only the number of the `backup` |
+| `GET /-/uploads/<ticket>` | `piece_size`, `first` (all pieces before it are saved), `until` (the first one that the vault does not take yet), `here` (those from `first` on that have arrived too) and `problem`. When the upload is complete, only the number of the `backup` |
 | `PUT /-/uploads/<ticket>/<number>` | One piece, with its SHA-256 in hex in the header `x-respaldo-body`. The pieces of all files are counted together, in the order of the files. Each file begins a new piece, and an empty file has none. `503` means that the server first has to save what it has: try the same piece again after a few seconds. The vault says that before it has read the piece, so a browser may only see a broken connection, and has to do the same then. `403` means that the ticket is too old |
 
 The answer of `GET /overview`, with times in milliseconds since 1970 and sizes in bytes:

@@ -21,7 +21,6 @@ use anyhow::{Context, bail, ensure};
 use auth::Caller;
 use axum::{
     Json, Router,
-    body::BodyDataStream,
     extract::{Request, State},
     http::{Method, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
@@ -37,7 +36,7 @@ use std::{
     collections::HashMap,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicU64},
     time::SystemTime,
 };
 use tokio::fs;
@@ -93,7 +92,8 @@ struct Vault {
     links: link::Links,
     /// When each machine was heard last, since the start.
     seen: std::sync::Mutex<HashMap<String, u64>>,
-    started: u64,
+    /// When the vault began, or earlier if its clock was fast then.
+    started: AtomicU64,
     nonces: auth::Nonces,
     runs: runs::Runs,
     registry: registry::Registry,
@@ -108,6 +108,8 @@ struct Vault {
     notices: std::sync::Mutex<HashMap<String, Option<space::Notice>>>,
     /// The space that each app used when it was measured last.
     spaces: std::sync::Mutex<HashMap<String, space::Space>>,
+    /// How much each app receives now.
+    arriving: std::sync::Mutex<HashMap<String, u64>>,
     /// The space that each app used after the last time its data was cleaned up.
     pruned: std::sync::Mutex<HashMap<String, u64>>,
     uploads: store::Uploads,
@@ -179,11 +181,11 @@ fn io(e: std::io::Error) -> Fail {
 async fn handle(State(vault): State<Arc<Vault>>, request: Request) -> Response {
     vault.require_same_folder();
     let (parts, body) = request.into_parts();
-    let mut body = body.into_data_stream();
+    let mut body = store::Incoming::new(body);
     // On its own task, because a machine that hangs up must not stop the vault between two steps.
     let answer = tokio::spawn(async move {
         let answer = route(&vault, &parts, &mut body).await;
-        store::skip(&mut body).await;
+        body.skip().await;
         answer.unwrap_or_else(|(code, why)| {
             if code == StatusCode::FORBIDDEN {
                 // Without the ticket of a browser.
@@ -197,7 +199,7 @@ async fn handle(State(vault): State<Arc<Vault>>, request: Request) -> Response {
     answer.await.expect("the task does not panic")
 }
 
-async fn route(vault: &Arc<Vault>, request: &Parts, body: &mut BodyDataStream) -> Res<Response> {
+async fn route(vault: &Arc<Vault>, request: &Parts, body: &mut store::Incoming) -> Res<Response> {
     let parts: Vec<&str> = request.uri.path().split('/').filter(|p| !p.is_empty()).collect();
     let (app, rest) = parts.split_first().ok_or(BAD_PATH)?;
     if *app == "-" {
@@ -286,7 +288,11 @@ async fn route(vault: &Arc<Vault>, request: &Parts, body: &mut BodyDataStream) -
                 _ => vault.runs.require_open(app, &caller.machine)?,
             }
             space::require_account(vault, app)?;
-            let size = store::write(vault, &path, &caller.body_hash, body).await?;
+            let length =
+                request.headers.get(header::CONTENT_LENGTH).and_then(|length| length.to_str().ok()?.parse().ok());
+            let size = length.ok_or((StatusCode::LENGTH_REQUIRED, "say how much you send"))?;
+            let _arriving = space::Arriving::new(vault, app, size)?;
+            store::write(vault, &path, &caller.body_hash, body).await?;
             space::grew(vault, app, size);
             if kind == "config" && !exists {
                 vault.runs.clear(app); // the app is ready, for every machine
@@ -305,7 +311,12 @@ async fn route(vault: &Arc<Vault>, request: &Parts, body: &mut BodyDataStream) -
 }
 
 /// What is not about one app. No app has the name `-`.
-async fn route_machine(vault: &Arc<Vault>, request: &Parts, rest: &[&str], body: &mut BodyDataStream) -> Res<Response> {
+async fn route_machine(
+    vault: &Arc<Vault>,
+    request: &Parts,
+    rest: &[&str],
+    body: &mut store::Incoming,
+) -> Res<Response> {
     match (&request.method, rest) {
         (&Method::POST, ["link"]) => {
             let caller = auth::check_guest(vault, request)?;
@@ -370,12 +381,13 @@ async fn add(vault: &Vault, app: &str, machine: Option<&str>) -> Res<()> {
         (apps < MOST_APPS).then_some(()).ok_or((StatusCode::CONFLICT, "this account has too many apps"))
     };
     has_room(&vault.settings.now())?;
-    let password_file = vault.settings.new_password(app).map_err(io)?;
     let add = |config: &mut Config| {
         has_room(config)?;
         if machine.is_some_and(|machine| !config.may_create(machine, app)) {
             return Err(deny("not an app of this machine"));
         }
+        // Here only one at a time makes it. Two could otherwise get different ones.
+        let password_file = vault.settings.new_password(app).map_err(io)?;
         config.apps.insert(app.into(), App { password_file });
         if let Some(machine) = machine {
             config.machines.get_mut(machine).ok_or(settings::NO_MACHINE)?.apps.push(app.into());
@@ -465,7 +477,7 @@ async fn main() -> anyhow::Result<()> {
         settings,
         links: Default::default(),
         seen: Default::default(),
-        started: now_ms(),
+        started: now_ms().into(),
         nonces: Default::default(),
         downloads: Default::default(),
         uploading: Default::default(),
@@ -474,6 +486,7 @@ async fn main() -> anyhow::Result<()> {
         cleaning: Default::default(),
         notices: Default::default(),
         spaces: Default::default(),
+        arriving: Default::default(),
         pruned: Default::default(),
     };
     let vault = Arc::new(vault);

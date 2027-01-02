@@ -309,8 +309,19 @@ impl Vault {
         read(self.client.get("/overview")).await
     }
 
+    /// An administrator can do something about the problems of the whole server, also without an app.
+    pub async fn overview_for(&self, user: &User) -> Result<Overview, VaultError> {
+        if user.is_admin {
+            self.overview().await
+        } else {
+            self.account(user).overview().await
+        }
+    }
+
     pub async fn set_account_limit(&self, account: &str, limit_mb: Option<u64>) -> Result<(), VaultError> {
-        send(self.client.put(format!("/accounts/{account}")).json(limit_mb)).await?;
+        // A sign-up waits for this in the middle of a transaction, and nobody else can save anything until then.
+        let request = self.client.put(format!("/accounts/{account}")).json(limit_mb);
+        send(request.timeout(3.seconds())).await?;
         Ok(())
     }
 

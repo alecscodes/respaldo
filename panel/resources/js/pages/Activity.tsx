@@ -26,10 +26,11 @@ export default function Activity({ entries }: Props) {
                 <ul className="border-t-2 border-soft">
                     {entries.data.map((entry) => (
                         <Row key={entry.id}>
-                            <span className="heading w-36 max-sm:w-full">{moment(entry.created_at)}</span>
+                            <span className="heading w-52 max-sm:w-full">{moment(entry.created_at)}</span>
                             <span className="min-w-56 flex-1">{entry.text}</span>
                             <span className="text-muted">
-                                {entry.actor}, {entry.ip_address ?? 'on the server'}
+                                {entry.actor}
+                                {entry.ip_address !== null && `, ${entry.ip_address}`}
                             </span>
                         </Row>
                     ))}

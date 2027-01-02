@@ -3,18 +3,20 @@
 //! so it can always be made again.
 
 use crate::{
-    Fail, Res, Vault,
+    Fail, Res, Vault, archives,
+    download::Running,
     registry::{Book, Held, sure},
     runs,
 };
-use anyhow::Context;
+use anyhow::{Context, anyhow, ensure};
 use axum::http::StatusCode;
 use respaldo_protocol::warn;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Row, Transaction, named_params, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io::{BufRead, BufReader},
+    iter,
     path::PathBuf,
     process::Stdio,
     sync::Arc,
@@ -41,6 +43,9 @@ const IN: &str = "machine = :machine AND first <= :number AND (gone IS NULL OR g
 /// How many rows are sent at once.
 pub const PAGE: usize = 1000;
 
+/// A machine can send folders that hold each other, and then a few MB are a list without an end.
+const MOST_FILES: usize = if cfg!(test) { 1000 } else { 20_000_000 };
+
 /// A line of `restic ls`.
 #[derive(Deserialize)]
 struct Node {
@@ -48,7 +53,7 @@ struct Node {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
-    size: i64,
+    size: u64,
     #[serde(default)]
     mode: i64,
     #[serde(default)]
@@ -159,22 +164,30 @@ pub fn remove(path: &std::path::Path) -> std::io::Result<()> {
 /// Reads the backups that are new and forgets those that are gone. Nobody waits for this.
 pub async fn update(vault: &Arc<Vault>, app: &str) {
     let (Ok(held), Ok(reading)) = (vault.registry.held(app).await, vault.read(app)) else { return };
+    let Ok(unlisted) = vault.registry.read(app, |book| book.unlisted.clone()).await else { return };
     let (work, id) = (vault.clone(), app.to_string());
     let done = tokio::task::spawn_blocking(move || {
         let _reading = reading;
         let path = path(&work, &id);
         std::fs::create_dir_all(path.parent().expect("a folder"))?;
         let list = |snapshot: &str| list(&work, &id, snapshot);
-        match catch_up(&path, &held, list) {
+        match catch_up(&path, &held, &unlisted, list) {
             Err(e) if damaged(&e) => {
                 remove(&path)?;
-                catch_up(&path, &held, list)
+                catch_up(&path, &held, &unlisted, list)
             }
             done => done,
         }
     });
-    if let Err(e) = done.await.expect("the task does not panic") {
+    let warn = |e: &anyhow::Error| {
         warn(format!("{app}: cannot list the files of every backup, trying again in an hour: {e:#}"));
+    };
+    let failed = done.await.expect("the task does not panic").unwrap_or_else(|e| {
+        warn(&e);
+        vec![]
+    });
+    for (backup, e) in &failed {
+        warn(&anyhow!("backup {}: {e:#}", backup.number));
     }
     let all = |db: &Connection| {
         let mut query = db.prepare("SELECT machine, number, upheaval FROM recording ORDER BY number")?;
@@ -186,7 +199,12 @@ pub async fn update(vault: &Arc<Vault>, app: &str) {
     // When the list is made again, some backups in between are gone, and those that are left differ more.
     let note = |book: &mut Book| {
         for (machine, number, upheaval) in all {
-            book.was_compared(machine, number, upheaval);
+            // One upload has nothing to do with the one before it.
+            book.was_compared(machine, number, upheaval.filter(|_| !archives::is_archive(app)));
+        }
+        // When the disk of the server is full, it is not because of the backup.
+        for (backup, _) in failed.into_iter().filter(|(_, e)| !e.is::<rusqlite::Error>()) {
+            book.was_not_listed(backup.machine, backup.number);
         }
     };
     let _ = vault.registry.change(vault, app, sure(note)).await;
@@ -209,33 +227,38 @@ struct Summary {
 
 #[derive(Deserialize)]
 struct Snapshot {
+    #[serde(default)]
     summary: Summary,
 }
 
 /// The files in a snapshot, one after the other, because there can be millions.
 fn list(vault: &Vault, app: &str, snapshot: &str) -> anyhow::Result<(Summary, Nodes)> {
     let mut command = runs::command(vault, app)?;
-    let mut child = command.args(["ls", "--json", "--no-lock", snapshot]).stdout(Stdio::piped()).spawn()?;
-    let mut lines = BufReader::new(child.stdout.take().context("no output from restic")?).lines();
+    let child = command.args(["ls", "--json", "--no-lock", snapshot]).stdout(Stdio::piped()).spawn()?;
+    let mut child = Running(child);
+    let mut lines = BufReader::new(child.0.stdout.take().context("no output from restic")?).lines();
     let Snapshot { summary } = serde_json::from_str(&lines.next().context("restic did not list the backup")??)?;
     let mut child = Some(child);
-    let nodes = std::iter::from_fn(move || match lines.next() {
+    let nodes = iter::from_fn(move || match lines.next() {
         Some(line) => Some(line.map_err(Into::into).and_then(|line| Ok(serde_json::from_str(&line)?))),
         // Without this, half a list would look like a backup in which files are gone.
-        None => match child.take()?.wait() {
+        None => match child.take()?.0.wait() {
             Ok(status) if status.success() => None,
-            Ok(status) => Some(Err(anyhow::anyhow!("restic ls: {status}"))),
+            Ok(status) => Some(Err(anyhow!("restic ls: {status}"))),
             Err(e) => Some(Err(e.into())),
         },
     });
     Ok((summary, Box::new(nodes)))
 }
 
+/// Returns the first backup of each machine that could not be added, and why. One that is in `unlisted` stands there
+/// without files, so that the next one can be added.
 fn catch_up(
     path: &std::path::Path,
     held: &[Held],
+    unlisted: &BTreeSet<u64>,
     list: impl Fn(&str) -> anyhow::Result<(Summary, Nodes)>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<(Held, anyhow::Error)>> {
     let mut db = open(path)?;
     let mut known: HashMap<u64, String> = db
         .prepare("SELECT number, machine FROM recording")?
@@ -249,16 +272,21 @@ fn catch_up(
         known.clear();
     }
     // Each backup needs the one before it, but only of the same machine.
-    let mut failed: HashMap<&str, anyhow::Error> = HashMap::new();
+    let mut failed: Vec<(Held, anyhow::Error)> = vec![];
     for backup in held.iter().filter(|backup| missing(&known, backup)) {
-        if failed.contains_key(backup.machine.as_str()) {
+        if failed.iter().any(|(first, _)| first.machine == backup.machine) {
             continue;
         }
         let change = db.transaction()?;
-        match add(&change, backup, &list) {
+        let added = if unlisted.contains(&backup.number) {
+            add(&change, backup, |_| Ok((Summary::default(), Box::new(iter::empty()))))
+        } else {
+            add(&change, backup, &list)
+        };
+        match added {
             Ok(()) => change.commit()?,
             Err(e) if damaged(&e) => return Err(e),
-            Err(e) => drop(failed.insert(&backup.machine, e.context(format!("backup {}", backup.number)))),
+            Err(e) => failed.push((backup.clone(), e)),
         }
     }
     let gone: Vec<u64> =
@@ -275,7 +303,7 @@ fn catch_up(
         )?;
         change.commit()?;
     }
-    failed.into_values().next().map_or(Ok(()), Err)
+    Ok(failed)
 }
 
 /// Somebody who deletes or encrypts the files of a machine leaves almost nothing as it was. A file that only has
@@ -293,6 +321,11 @@ fn upheaval(db: &Connection, number: u64, machine: &str) -> rusqlite::Result<Opt
     Ok(many.then(|| format!("{lost} of the {before} files of {machine} are gone or different")))
 }
 
+/// SQLite has no larger numbers, and no file is that large.
+fn storable(size: u64) -> i64 {
+    i64::try_from(size).unwrap_or(i64::MAX)
+}
+
 /// Compares a backup with the last one of the same machine, and writes down only what is different.
 fn add(db: &Transaction, backup: &Held, list: impl Fn(&str) -> anyhow::Result<(Summary, Nodes)>) -> anyhow::Result<()> {
     let Held { number, machine, parts, .. } = backup;
@@ -300,7 +333,7 @@ fn add(db: &Transaction, backup: &Held, list: impl Fn(&str) -> anyhow::Result<(S
         "CREATE TEMP TABLE now (part, folder INTEGER, name, kind, size, mode, time_ms, changed_ms);
          CREATE TEMP TABLE same (id INTEGER PRIMARY KEY);",
     )?;
-    let (mut unclear, mut size, mut added) = (false, 0, 0);
+    let (mut unclear, mut files, mut size, mut added) = (false, 0, 0_u64, 0_u64);
     {
         // SQLite reads the time, because the text is in the time zone of the machine, and that changes in summer.
         let time = "ifnull(CAST(unixepoch(?, 'subsec') * 1000 AS INTEGER), 0)";
@@ -310,9 +343,11 @@ fn add(db: &Transaction, backup: &Held, list: impl Fn(&str) -> anyhow::Result<(S
         for (part, snapshot) in parts {
             let mut last: Option<(String, i64)> = None;
             let (summary, nodes) = list(snapshot)?;
-            size += summary.total_bytes_processed;
-            added += summary.data_added_packed;
+            size = size.saturating_add(summary.total_bytes_processed);
+            added = added.saturating_add(summary.data_added_packed);
             for node in nodes {
+                files += 1;
+                ensure!(files <= MOST_FILES, "it has more than {MOST_FILES} files");
                 let Node { path, kind, size, mode, mtime, ctime } = node?;
                 unclear |= path.contains(char::REPLACEMENT_CHARACTER);
                 let (folder, name) = split(&path);
@@ -325,7 +360,7 @@ fn add(db: &Transaction, backup: &Held, list: impl Fn(&str) -> anyhow::Result<(S
                 };
                 last = Some((folder.into(), id));
                 // The high bits only repeat the type.
-                insert.execute(params![part, id, name, kind, size, mode & 0o7777, mtime, ctime])?;
+                insert.execute(params![part, id, name, kind, storable(size), mode & 0o7777, mtime, ctime])?;
             }
         }
     }
@@ -353,7 +388,8 @@ fn add(db: &Transaction, backup: &Held, list: impl Fn(&str) -> anyhow::Result<(S
         params![number, machine],
     )?;
     let upheaval = upheaval(db, *number, machine)?;
-    db.execute("INSERT INTO recording VALUES (?, ?, ?, ?, ?)", params![number, machine, upheaval, size, added])?;
+    let row = params![number, machine, upheaval, storable(size), storable(added)];
+    db.execute("INSERT INTO recording VALUES (?, ?, ?, ?, ?)", row)?;
     db.execute_batch("DROP TABLE now; DROP TABLE same;")?;
     Ok(())
 }
@@ -433,7 +469,7 @@ pub fn entries(db: &Connection, number: u64, part: Option<&str>, path: &str) -> 
 pub fn weight(db: &Connection, number: u64, part: &str, path: &str) -> rusqlite::Result<u64> {
     let below = format!("{}/", path.trim_end_matches('/'));
     let query = format!(
-        "SELECT ifnull(sum(size), 0) FROM file WHERE part = :part AND {IN}
+        "SELECT CAST(total(size) AS INTEGER) FROM file WHERE part = :part AND {IN}
              AND folder IN (SELECT id FROM folder WHERE path = :path OR substr(path, 1, length(:below)) = :below)"
     );
     let place = named_params! { ":path": path, ":below": below, ":part": part, ":machine": machine_of(db, number)?, ":number": number };
@@ -528,6 +564,8 @@ mod tests {
         ))
     }
 
+    const NONE: BTreeSet<u64> = BTreeSet::new();
+
     /// Runs `test` with a catalogue in a folder of its own.
     fn with_catalogue(name: &str, test: impl FnOnce(&std::path::Path)) {
         let folder = std::env::temp_dir().join(format!("respaldo-catalogue-{name}-{}", std::process::id()));
@@ -553,8 +591,8 @@ mod tests {
     fn it_knows_every_version_of_every_file() {
         with_catalogue("versions", |path| {
             let all = [held(1, "a.m1"), held(2, "a.m1"), held(3, "a.m2"), held(4, "a.m1")];
-            catch_up(path, &all[..2], history).unwrap();
-            catch_up(path, &all, history).unwrap();
+            catch_up(path, &all[..2], &NONE, history).unwrap();
+            catch_up(path, &all, &NONE, history).unwrap();
             let db = open(path).unwrap();
             let names = |number| {
                 let entries = folder(&db, number, None, "/www", 0).unwrap();
@@ -607,12 +645,50 @@ mod tests {
         with_catalogue("unreadable", |path| {
             let all = [held(1, "a.m1"), held(3, "a.m2"), held(4, "a.m1")];
             let list = |snapshot: &str| if snapshot == "1" { files(&["bad"]) } else { history(snapshot) };
-            assert_eq!(format!("{:#}", catch_up(path, &all, list).unwrap_err()), "backup 1: restic failed");
+            let failed = catch_up(path, &all, &NONE, list).unwrap();
+            let failed: Vec<_> = failed.iter().map(|(backup, e)| (backup.number, e.to_string())).collect();
+            assert_eq!(failed, [(1, "restic failed".to_string())]);
             let db = open(path).unwrap();
             assert_eq!(folder(&db, 3, None, "/", 0).unwrap().len(), 1);
             assert!(machine_of(&db, 1).is_err() && machine_of(&db, 4).is_err(), "nothing is wrong or missing in it");
-            catch_up(path, &all, history).unwrap();
+            catch_up(path, &all, &NONE, history).unwrap();
             assert_eq!(folder(&db, 4, None, "/www", 0).unwrap().len(), 3);
+        });
+    }
+
+    #[test]
+    fn a_backup_that_the_owner_accepted_without_its_files_does_not_stop_the_next() {
+        with_catalogue("accepted", |path| {
+            let all = [held(1, "a.m1"), held(2, "a.m1"), held(4, "a.m1")];
+            let list = |snapshot: &str| if snapshot == "2" { files(&["bad"]) } else { history(snapshot) };
+            assert_eq!(catch_up(path, &all, &[2].into(), list).unwrap().len(), 0);
+            let db = open(path).unwrap();
+            let count = |number| folder(&db, number, None, "/www", 0).unwrap().len();
+            assert_eq!([1, 2, 4].map(count), [3, 0, 3]);
+        });
+    }
+
+    #[test]
+    fn what_a_machine_makes_up_does_not_stop_the_list() {
+        let Snapshot { summary } = serde_json::from_str("{}").unwrap();
+        let node: Node =
+            serde_json::from_str(r#"{"path": "/a", "type": "file", "size": 18446744073709551615}"#).unwrap();
+        let summary = Summary { total_bytes_processed: u64::MAX, ..summary };
+        let once = std::cell::RefCell::new(Some((summary, Box::new(iter::once(Ok(node))) as Nodes)));
+        with_catalogue("made-up", |path| {
+            let list = |_: &str| once.take().context("only one");
+            assert!(catch_up(path, &[held(1, "a.m1")], &NONE, list).unwrap().is_empty());
+            let db = open(path).unwrap();
+            assert_eq!(weight(&db, 1, "files", "/").unwrap(), i64::MAX as u64);
+            assert_eq!(sizes(&db).unwrap(), [(1, (i64::MAX as u64, 0))].into());
+
+            let endless = |_: &str| {
+                let line = |n| format!(r#"{{"path": "/{n}", "type": "file"}}"#);
+                let nodes = (0..).map(move |n: u64| Ok(serde_json::from_str::<Node>(&line(n))?));
+                Ok((Summary::default(), Box::new(nodes) as Nodes))
+            };
+            let failed = catch_up(path, &[held(1, "a.m1"), held(2, "a.m1")], &NONE, endless).unwrap();
+            assert_eq!(failed[0].1.to_string(), "it has more than 1000 files");
         });
     }
 
@@ -620,7 +696,7 @@ mod tests {
     fn files_whose_names_look_the_same_do_not_stop_the_list() {
         with_catalogue("same", |path| {
             let list = |_: &str| files(&["/\u{fffd} 1 01:00:00Z", "/\u{fffd} 1 01:00:00Z", "/a 1 01:00:00Z"]);
-            catch_up(path, &[held(1, "a.m1"), held(2, "a.m1")], list).unwrap();
+            catch_up(path, &[held(1, "a.m1"), held(2, "a.m1")], &NONE, list).unwrap();
             assert_eq!(folder(&open(path).unwrap(), 2, None, "/", 0).unwrap().len(), 2);
         });
     }
@@ -636,14 +712,14 @@ mod tests {
                 let line = move |n| Node {
                     path: format!("/{n}"),
                     kind: "file".into(),
-                    size: if n < other { 1 } else { 2 + number as i64 },
+                    size: if n < other { 1 } else { 2 + number as u64 },
                     mode: 0,
                     mtime: format!("2026-01-01T0{number}:00:00Z"),
                     ctime: String::new(),
                 };
                 Ok((Summary::default(), Box::new((0..count).map(move |n| Ok(line(n)))) as Nodes))
             };
-            catch_up(path, &[1, 2, 3, 4, 5, 6, 7].map(|number| held(number, "a.m1")), list).unwrap();
+            catch_up(path, &[1, 2, 3, 4, 5, 6, 7].map(|number| held(number, "a.m1")), &NONE, list).unwrap();
             let db = open(path).unwrap();
             let of = |number| upheaval(&db, number, "a.m1").unwrap();
             assert_eq!([1, 2, 5, 6, 7].map(of), [const { None }; 5]);
@@ -663,16 +739,16 @@ mod tests {
     fn it_forgets_backups_that_are_gone() {
         with_catalogue("gone", |path| {
             let mut all = vec![held(1, "a.m1"), held(2, "a.m1"), held(4, "a.m1")];
-            catch_up(path, &all, history).unwrap();
+            catch_up(path, &all, &NONE, history).unwrap();
             all.remove(1);
-            catch_up(path, &all, history).unwrap();
+            catch_up(path, &all, &NONE, history).unwrap();
             let db = open(path).unwrap();
             let left = versions(&db, "a.m1", None, "/www/b").unwrap();
             assert_eq!(left.iter().map(|e| (e.size, e.first, e.last)).collect::<Vec<_>>(), [(2, 1, 1), (2, 4, 4)]);
             let new = &entries(&db, 4, None, "/www/new").unwrap()[0];
             assert_eq!((new.first, new.last), (4, 4));
             all.remove(0);
-            catch_up(path, &all, history).unwrap();
+            catch_up(path, &all, &NONE, history).unwrap();
             assert!(find(&db, "c_d", 0).unwrap().is_empty());
         });
     }
@@ -680,18 +756,19 @@ mod tests {
     #[test]
     fn half_a_list_is_no_backup_and_a_damaged_catalogue_is_made_again() {
         with_catalogue("damaged", |path| {
-            catch_up(path, &[held(1, "a.m1")], history).unwrap();
+            catch_up(path, &[held(1, "a.m1")], &NONE, history).unwrap();
             let all = [held(1, "a.m1"), held(2, "a.m1")];
-            assert!(catch_up(path, &all, |_| files(&["/www dir 02:00:00Z", "broken"])).is_err());
+            let failed = catch_up(path, &all, &NONE, |_| files(&["/www dir 02:00:00Z", "broken"])).unwrap();
+            assert_eq!(failed.len(), 1);
             assert_eq!(open(path).unwrap().query_row("SELECT count(*) FROM file", [], |row| row.get(0)), Ok(4));
-            catch_up(path, &all[1..], history).unwrap(); // the first one is missing now
-            catch_up(path, &all, history).unwrap();
+            catch_up(path, &all[1..], &NONE, history).unwrap(); // the first one is missing now
+            catch_up(path, &all, &NONE, history).unwrap();
             let db = open(path).unwrap();
             assert_eq!(folder(&db, 1, None, "/www", 0).unwrap().len(), 3);
             assert_eq!(entries(&db, 2, None, "/www/b").unwrap()[0].size, 20);
             remove(path).unwrap();
             std::fs::write(path, "this is no database".repeat(100)).unwrap();
-            assert!(damaged(&catch_up(path, &all, history).unwrap_err()));
+            assert!(damaged(&catch_up(path, &all, &NONE, history).unwrap_err()));
         });
     }
 }

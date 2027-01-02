@@ -69,7 +69,8 @@ declare module '@inertiajs/core' {
         flashDataType: { toast?: string; token?: string };
         sharedPageProps: {
             user: User | null;
-            isConfirmed: boolean;
+            /** Until then, dangerous actions do not ask for the password again. */
+            confirmedUntil: string | null;
             /** Nothing when the vault does not answer. */
             shelf: Shelf | null;
         };

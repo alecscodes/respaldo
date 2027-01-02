@@ -3,13 +3,17 @@
 //! the disk never needs room for the files a second time. In the end they are a backup like any other.
 
 use crate::{
-    Fail, Res, Vault, download::zip_time, io, registry::Book, runs, settings::random, space, store, tickets::Tickets,
+    Fail, Res, Vault,
+    download::{Dump, utc},
+    io,
+    registry::Book,
+    runs,
+    settings::random,
+    space, store,
+    tickets::Tickets,
 };
 use anyhow::{Context, anyhow, ensure};
-use axum::{
-    body::BodyDataStream,
-    http::{HeaderMap, StatusCode},
-};
+use axum::http::{HeaderMap, StatusCode};
 use respaldo_protocol::{
     Backup, Disk, FILES, Finish, H_BODY, Proof, account, now_ms, size, valid_hash, valid_id, valid_label, warn,
 };
@@ -151,6 +155,15 @@ impl Order {
         steps
     }
 
+    /// The pieces that the vault takes now: those of the next steps.
+    fn window(&self, done: usize) -> Range<u64> {
+        let steps = self.steps();
+        let next = &steps[done.min(steps.len())..];
+        let all = self.pieces(self.files.len() - 1).end;
+        let start = next.first().map_or(all, |step| self.pieces_of(step).start);
+        start..next.iter().take(AHEAD).next_back().map_or(all, |step| self.pieces_of(step).end)
+    }
+
     fn pieces_of(&self, step: &Step) -> Range<u64> {
         match step {
             Step::Files(files) => self.pieces(files.start).start..self.pieces(files.end - 1).end,
@@ -181,7 +194,7 @@ impl Default for Uploading {
     }
 }
 
-fn is_archive(app: &str) -> bool {
+pub fn is_archive(app: &str) -> bool {
     valid_id(app) && app.split_once('.').is_some_and(|(_, name)| name == APP)
 }
 
@@ -248,7 +261,8 @@ pub async fn list(vault: &Vault, app: &str) -> Res<Vec<Value>> {
     let mut uploads = vec![];
     for (id, upload) in vault.registry.read(app, |book| book.uploads.clone()).await? {
         let order = read_order(vault, &id).await?;
-        let (first, here) = arrived(vault, &id, &order, upload.done.len()).await?;
+        let first = order.window(upload.done.len()).start;
+        let here = arrived(vault, &id, first).await?;
         uploads.push(json!({
             "id": id, "label": order.label, "files": order.files, "size": order.size(),
             "pieces": order.pieces(order.files.len() - 1).end, "arrived": first + here.len() as u64,
@@ -278,14 +292,12 @@ fn use_ticket(vault: &Vault, ticket: &str) -> Res<(String, String)> {
     allowed.ok_or((StatusCode::FORBIDDEN, "the panel has to allow this upload again"))
 }
 
-/// The first piece that is not in the repository yet, and the ones after it that are on the disk.
-async fn arrived(vault: &Vault, upload: &str, order: &Order, done: usize) -> Res<(u64, Vec<u64>)> {
-    let steps = order.steps();
-    let first = steps.get(done).map_or(order.pieces(order.files.len() - 1).end, |step| order.pieces_of(step).start);
+/// The pieces from the first that is not in the repository yet, as far as they are on the disk.
+async fn arrived(vault: &Vault, upload: &str, first: u64) -> Res<Vec<u64>> {
     let names = store::names(&folder(&vault.data).join(upload)).await.map_err(io)?;
     let mut here: Vec<u64> = names.iter().filter_map(|name| name.parse().ok()).filter(|n| *n >= first).collect();
     here.sort_unstable();
-    Ok((first, here))
+    Ok(here)
 }
 
 /// What the browser has to send, and how the upload is.
@@ -298,9 +310,10 @@ pub async fn show(vault: &Vault, ticket: &str) -> Res<Value> {
     match vault.registry.read(&app, state).await? {
         (Some(done), _) => {
             let order = read_order(vault, &upload).await?;
-            let (first, here) = arrived(vault, &upload, &order, done).await?;
+            let Range { start, end } = order.window(done);
+            let here = arrived(vault, &upload, start).await?;
             let problem = vault.uploading.problems.lock().expect("problems").get(&upload).cloned();
-            Ok(json!({ "piece_size": PIECE, "first": first, "here": here, "problem": problem }))
+            Ok(json!({ "piece_size": PIECE, "first": start, "until": end, "here": here, "problem": problem }))
         }
         (None, Some(number)) => Ok(json!({ "backup": number })),
         (None, None) => Err(NO_UPLOAD),
@@ -313,25 +326,18 @@ pub async fn receive(
     ticket: &str,
     piece: u64,
     headers: &HeaderMap,
-    body: &mut BodyDataStream,
+    body: &mut store::Incoming,
 ) -> Res<()> {
     let (app, upload) = use_ticket(vault, ticket)?;
     let done = vault.registry.read(&app, |book| book.uploads.get(&upload).map(|upload| upload.done.len())).await?;
     let done = done.ok_or(NO_UPLOAD)?; // after a lost answer the browser asks, and hears that all is complete
     let order = read_order(vault, &upload).await?;
-    let steps = order.steps();
-    let (from, until) = match &steps[done.min(steps.len())..] {
-        [] => return Ok(()),
-        [first, rest @ ..] => {
-            let last = rest.iter().take(AHEAD - 1).next_back().unwrap_or(first);
-            (order.pieces_of(first).start, order.pieces_of(last).end)
-        }
-    };
-    if piece < from {
+    let window = order.window(done);
+    if piece < window.start {
         return Ok(()); // sent again after a lost answer
     }
     let (file, first) = order.file_of(piece).ok_or(crate::BAD_REQUEST)?;
-    if piece >= until {
+    if piece >= window.end {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the server first has to save what it already has"));
     }
     space::require_account(vault, &app)?;
@@ -468,15 +474,17 @@ fn save(
         Step::Join { file, steps } => {
             let Entry { path, size, time_ms } = &order.files[*file];
             // Restic gives this file the time of the backup.
-            restic.env("TZ", "UTC").args(["--time", &zip_time(time_ms / 1000).to_string()]);
+            let at = utc(time_ms / 1000);
+            let [year, month] = [at.tm_year + 1900, at.tm_mon + 1];
+            let time =
+                format!("{year:04}-{month:02}-{:02} {:02}:{:02}:{:02}", at.tm_mday, at.tm_hour, at.tm_min, at.tm_sec);
+            restic.env("TZ", "UTC").args(["--time", &time]);
             restic.args(["--stdin", "--stdin-filename"]).arg(Path::new("/").join(path));
             let output = feed(&mut restic, |input| {
                 done[steps.clone()].iter().try_for_each(|part| {
-                    let mut dump = runs::command(vault, app)?;
-                    let mut dump = dump.args(["dump", "--no-lock", part, "/part"]).stdout(Stdio::piped()).spawn()?;
-                    std::io::copy(&mut dump.stdout.take().context("no output from restic")?, input)?;
-                    ensure!(dump.wait()?.success(), "restic could not read what it had saved");
-                    Ok(())
+                    let mut dump = Dump::start(vault, app, &[part, "/part"])?;
+                    std::io::copy(&mut dump.1, input)?;
+                    dump.finish()
                 })
             })?;
             check(&output, 1, *size)

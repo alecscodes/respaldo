@@ -32,6 +32,17 @@ pub fn line(config: &Path, state: &Path) -> String {
     format!("*/5 * * * * PATH={programs} {} >/dev/null 2>{problem}", command(config))
 }
 
+/// What to do when nothing starts the backups.
+pub fn advice(config: &Path, state: &Path) -> String {
+    let how = if cfg!(target_os = "macos") || find("crontab").is_err() {
+        "Run `respaldo edit` for one of your apps, which can use the timer of this system. Or add this line where your \
+         hosting has its cron jobs"
+    } else {
+        "Run `crontab -e` and add this line"
+    };
+    format!("{how}:\n{}", line(config, state))
+}
+
 fn programs() -> String {
     std::env::var("PATH").unwrap_or_default()
 }
@@ -74,7 +85,8 @@ pub fn install(config: &Path, state: &Path) -> Result<()> {
         let _ = run("launchctl", &["bootout", &format!("{domain}/{NAME}")]); // an earlier one
         private_dir(file.parent().context("a file needs a folder")?)?;
         write(&file, launch_agent_text(config, state).as_bytes(), 0o600)?;
-        return run("launchctl", &["bootstrap", &domain, &file.to_string_lossy()]);
+        return run("launchctl", &["bootstrap", &domain, &file.to_string_lossy()])
+            .context("this only works while you are signed in on the screen of this Mac, and not over SSH");
     }
     if find("crontab").is_ok() {
         let added = added(&read_crontab()?, &line(config, state), &command(config));

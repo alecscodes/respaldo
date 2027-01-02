@@ -17,7 +17,8 @@ import { Field } from '@/components/ui/field';
 import { AppLayout } from '@/layouts/app-layout';
 import { useColours } from '@/lib/colours';
 import { ARCHIVES } from '@/lib/files';
-import { MB_PER_GB, countOf, formatBytes, nameOf, useDates } from '@/lib/format';
+import { MB_PER_GB, countOf, endOfTrash, formatBytes, nameOf, useDates } from '@/lib/format';
+import { isBusy, usePollWhile } from '@/lib/poll';
 import type { App, AppReport, Backup, Shelf } from '@/types';
 
 type Props = {
@@ -228,14 +229,13 @@ const Space = ({ app, space, count }: { app: App; space: Props['space']; count: 
 const Actions = ({ app }: { app: App }) => {
     const options = { preserveScroll: true };
     const isAsked = app.backups.asked.length > 0;
-    const isBusy = app.running !== null || isAsked;
     const critical = `/apps/${app.name}/critical`;
     return (
         <div className="grid gap-3">
             <div className="flex flex-wrap gap-3">
                 <Button
                     variant="primary"
-                    disabled={isBusy}
+                    disabled={isBusy(app)}
                     onClick={() => router.post(`/apps/${app.name}/backup-requests`, {}, options)}
                 >
                     <Icon name="record" />
@@ -267,8 +267,9 @@ export default function Show({ name, backups, previews, space }: Props) {
     const colourOf = useColours();
     const [shown, setShown] = useState(PAGE);
     const [isRemoving, setIsRemoving] = useState(false);
-    const { date } = useDates();
+    const { date, day } = useDates();
     const app = shelf?.apps.find((candidate) => candidate.name === name);
+    usePollWhile(app !== undefined && isBusy(app), 'backups');
     if (!shelf || !app) return <AppLayout>{null}</AppLayout>;
 
     const isRemoved = app.backups.removed_ms !== null;
@@ -280,10 +281,10 @@ export default function Show({ name, backups, previews, space }: Props) {
     const frees = new Map(space?.map((gain) => [gain.backup, gain.frees]));
     const { used, limit } = app.space ?? { used: 0, limit: null };
 
-    const pick = (day: string) => {
-        const index = newestFirst.findLastIndex((backup) => date(backup.time_ms) === day);
+    const pick = (picked: string) => {
+        const index = newestFirst.findLastIndex((backup) => date(backup.time_ms) === picked);
         flushSync(() => setShown(Math.max(shown, index + 1)));
-        document.getElementById(`day-${day}`)?.scrollIntoView({ behavior: 'smooth' });
+        document.getElementById(`day-${picked}`)?.scrollIntoView({ behavior: 'smooth' });
     };
 
     return (
@@ -295,7 +296,8 @@ export default function Show({ name, backups, previews, space }: Props) {
                         className="outline-block flex scheme-light flex-wrap items-center gap-4 bg-orange p-4 text-ink"
                     >
                         <p className="flex-1 font-semibold">
-                            {name} was removed. It is deleted for good 7 days later, with all its backups.
+                            {name} was removed. On {day(endOfTrash(app.backups.removed_ms ?? 0))} it is deleted for good,
+                            with all its backups.
                         </p>
                         <Button onClick={() => router.delete(`/apps/${name}/removal`)}>Bring it back</Button>
                     </div>

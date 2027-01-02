@@ -1,7 +1,7 @@
 //! Making users, signing in, and what a session may do.
 
 use app::actions::{is_setup_code, setup_code};
-use app::models::{AuditEntry, Invitation, User};
+use app::models::{AuditEntry, CONSOLE, Invitation, User};
 use laravel::auth::TwoFactorCredentials;
 use laravel::crypt::Encrypted;
 use laravel::model::create;
@@ -129,6 +129,7 @@ async fn an_invitation_makes_one_user_with_a_limit(app: Application) -> laravel:
         .form(with(sign_up("maria"), "terms", ""))
         .await
         .assert_invalid(&["terms"]);
+    app.post(&link).form(sign_up(CONSOLE)).await.assert_invalid(&["name"]);
     // The vault has an app of alex, whom the panel does not know. A guest must not become alex.
     app.post(&link).form(sign_up("alex")).await.assert_invalid(&["name"]);
     app.post(&link)
@@ -375,7 +376,7 @@ async fn a_dangerous_action_is_confirmed_with_password_and_code(app: Application
         .with_cookies_from(&both)
         .await
         .assert_inertia()
-        .equals("isConfirmed", true);
+        .equals("confirmedUntil", "2026-12-31T12:10:00Z");
     app.delete("/apps/site")
         .acting_as(&user)
         .with_cookies_from(&both)
@@ -434,7 +435,7 @@ async fn a_command_on_the_server_lets_a_user_in_again(app: Application) -> larav
     assert!(!reset.has_two_factor());
     assert_ne!(reset.password, alex.password);
     app.command("user:reset nobody").await.assert_failed();
-    assert_eq!(AuditEntry::query().pluck(AuditEntry::actor).await?, ["server"]);
+    assert_eq!(AuditEntry::query().pluck(AuditEntry::actor).await?, [CONSOLE]);
     Ok(())
 }
 

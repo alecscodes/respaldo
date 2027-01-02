@@ -27,7 +27,12 @@ async function textOf(url: string, { method = 'get', headers, ...request }: Requ
 
 export async function ask<T>(url: string, request?: Request): Promise<T> {
     const data = await textOf(url, request);
-    return (data === '' ? undefined : JSON.parse(data)) as T;
+    try {
+        return (data === '' ? undefined : JSON.parse(data)) as T;
+    } catch {
+        // Such as a page of something in between that is not this server.
+        throw new Problem(502, 'The answer does not come from this server. Load the page again.');
+    }
 }
 
 /** Saves a text of the panel as a file, and never the page of a problem in its place. */

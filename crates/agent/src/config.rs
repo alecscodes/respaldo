@@ -225,8 +225,9 @@ fn check_private(path: &Path) -> Result<()> {
     ensure!(meta.uid() == me, "{} belongs to another user", path.display());
     ensure!(
         meta.mode() & 0o077 == 0,
-        "{} can be read by other users. Fix it with: chmod 600 '{}'",
+        "{} can be read by other users. Fix it with: chmod {} '{}'",
         path.display(),
+        if meta.is_dir() { 700 } else { 600 },
         path.display()
     );
     Ok(())

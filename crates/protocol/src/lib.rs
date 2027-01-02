@@ -120,11 +120,11 @@ pub struct Begin {
     pub last: Vec<u64>,
 }
 
-/// What a machine sends when a backup is complete: every part of it at once, so that it counts as a whole or not at
-/// all. Fields that a later version adds are ignored, because one such backup must not hide all the others.
 /// The label of a backup of how things were before a restore overwrote them.
 pub const BEFORE_RESTORE: &str = "before a restore";
 
+/// What a machine sends when a backup is complete: every part of it at once, so that it counts as a whole or not at
+/// all. Fields that a later version adds are ignored, because one such backup must not hide all the others.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Finish {
     /// Given by the vault at the beginning, so that the machine signs it too.

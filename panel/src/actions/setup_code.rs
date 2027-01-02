@@ -16,7 +16,7 @@ pub async fn setup_code() -> laravel::Result<Option<String>> {
     cache::get(KEY).await
 }
 
-/// Without a user a code works, and afterwards none does.
+/// The one who asks also has to see that there is no user yet, because the code stays.
 pub async fn is_setup_code(code: &str) -> laravel::Result<bool> {
     Ok(cache::get::<String>(KEY)
         .await?

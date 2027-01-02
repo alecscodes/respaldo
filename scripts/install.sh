@@ -107,7 +107,9 @@ main() {
     echo "Installed respaldo $version in $program"
     case ":$PATH:" in
         *":$folder:"*) ;;
-        *) echo "To type only \`respaldo\`, add this line to the file ~/.profile, and sign in again:
+        *)
+            case "${SHELL:-}" in */zsh) profile=.zprofile ;; *) profile=.profile ;; esac
+            echo "To type only \`respaldo\`, add this line to the file ~/$profile, and sign in again:
 export PATH=\"$folder:\$PATH\"" ;;
     esac
 

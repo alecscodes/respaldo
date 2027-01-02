@@ -23,7 +23,7 @@ export default function Confirm() {
                             />
                             <Field
                                 label="Code from your app"
-                                hint="Or one of your recovery codes."
+                                hint="Each code works once: if you just used it, wait for the next. Or one of your recovery codes."
                                 name="code"
                                 autoComplete="one-time-code"
                                 required

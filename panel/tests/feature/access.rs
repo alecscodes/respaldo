@@ -83,9 +83,10 @@ const SIGNED_IN: [(&str, &str); 59] = [
 ];
 
 /// Those that ask for the password and a code again.
-const DANGEROUS: [(&str, &str); 16] = [
+const DANGEROUS: [(&str, &str); 17] = [
     ("DELETE", "/apps/site"),
     ("DELETE", "/apps/site/backups/1/keep"),
+    ("POST", "/apps/site/backups/1/trash"),
     ("POST", "/apps/site/trusted-machines/web-1"),
     ("POST", "/machines"),
     ("PUT", "/machines/web-1"),

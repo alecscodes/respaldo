@@ -9,14 +9,12 @@ const PATHS = {
     record: 'M7 4l12 8-12 8z',
     pin: 'M8 3h8l-1 7 3 3v2H6v-2l3-3zM12 15v6',
     trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
-    undo: 'M4 9h10a6 6 0 010 12H8M4 9l5-5M4 9l5 5',
     close: 'M6 6l12 12M18 6L6 18',
     archive: 'M3 4h18v5H3zM5 9v11h14V9M10 13h4',
     folder: 'M3 6h6l2 2h10v11H3z',
     file: 'M6 3h8l4 4v14H6zM14 3v4h4',
     picture: 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15 9h.01',
     download: 'M12 4v11M7 11l5 5 5-5M4 20h16',
-    copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
 };
 
 export type IconName = keyof typeof PATHS;

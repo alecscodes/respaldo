@@ -46,17 +46,10 @@ async fn ask(vault: &Vault) -> Option<Overview> {
 async fn check_user(mut user: User, overview: Option<&Overview>) -> laravel::Result<()> {
     let now = laravel::now().timestamp();
     let findings = match overview {
-        Some(overview) => {
-            let mut findings = problems::find(overview, &user, now);
-            if laravel::config().section::<Panel>().copy_folder.is_some() {
-                let copied_at = cache::get(LAST_COPY).await?;
-                findings.extend(problems::find_in_panel_copy(overview, copied_at, &user, now));
-            }
-            findings
-        }
+        Some(overview) => find_problems(overview, &user, now).await?,
         None => vec![problems::vault_unreachable()],
     };
-    let known = remember(&user, &findings, overview.is_some(), now).await?;
+    let known = remember(&user, &findings, overview, now).await?;
     let mut channels = Channel::query().filter(Channel::user_id.eq(user.id)).get().await?;
     if channels.is_empty() {
         return Ok(());
@@ -70,11 +63,21 @@ async fn check_user(mut user: User, overview: Option<&Overview>) -> laravel::Res
     Ok(())
 }
 
-/// Opens new problems and ends those that are over. While the vault does not answer, nobody knows about the others.
+/// Everything that is wrong now for a user, also with the copy of the panel, which the vault does not know.
+pub async fn find_problems(overview: &Overview, user: &User, now: Timestamp) -> laravel::Result<Vec<Finding>> {
+    let mut findings = problems::find(overview, user, now);
+    if laravel::config().section::<Panel>().copy_folder.is_some() {
+        let copied_at = cache::get(LAST_COPY).await?;
+        findings.extend(problems::find_in_panel_copy(overview, copied_at, user, now));
+    }
+    Ok(findings)
+}
+
+/// Opens new problems and ends those that are over.
 async fn remember(
     user: &User,
     findings: &[Finding],
-    is_vault_there: bool,
+    overview: Option<&Overview>,
     now: Timestamp,
 ) -> laravel::Result<Vec<Problem>> {
     let mut problems = vec![];
@@ -95,7 +98,12 @@ async fn remember(
         .get()
         .await?;
     for mut problem in others {
-        if !is_vault_there && problem.kind != ProblemKind::VaultUnreachable {
+        let is_unknown = match overview {
+            None => problem.kind != ProblemKind::VaultUnreachable,
+            // A backup that has only begun can still fail.
+            Some(overview) => problem.kind == ProblemKind::Missed && problems::is_running(overview, &problem.about),
+        };
+        if is_unknown {
             continue;
         }
         if problem.told_at.is_none() || problem.kind.is_event() {

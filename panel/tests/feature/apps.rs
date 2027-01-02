@@ -145,7 +145,8 @@ async fn a_refusal_of_the_vault_is_shown(app: Application) -> laravel::Result<()
     let request = app
         .post("/apps/site/backups/1/trash")
         .from("/apps/site")
-        .acting_as(&alex().await?);
+        .acting_as(&alex().await?)
+        .password_confirmed();
     request
         .follow_redirects()
         .await
