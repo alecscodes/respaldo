@@ -52,8 +52,9 @@ if command -v ss >/dev/null && [ -z "$(RESPALDO_URL=$url docker compose ps --qui
         address=$(value "RESPALDO_${name%:*}")
         port=${address##*:}
         port=${port:-${name#*:}}
-        [ -z "$(ss -Hltn "sport = :$port")" ] ||
-            need "another program uses the port $port. Stop it, or if it is your own proxy, see .env.example"
+        user=$(ss -Hltnp "sport = :$port")
+        [ -z "$user" ] || need "another program uses the port $port. Stop it, or if it is your own proxy, see .env.example
+$user"
     done
 fi
 [ -z "$missing" ] || fail "nothing was changed. Run this again when that is solved"

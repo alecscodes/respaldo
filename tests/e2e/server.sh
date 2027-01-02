@@ -49,7 +49,8 @@ rm .env
 ok "it says at once what is missing, and changes nothing"
 if ./setup.sh https://localhost </dev/null >/dev/null 2>&1; then exit 1; fi
 printf 'RESPALDO_ACCEPT_TERMS=yes\nRESPALDO_OFFICIAL=yes\n' >.env
-if ./setup.sh https://localhost; then exit 1; fi
+if ./setup.sh https://localhost 2>"$work/official.txt"; then exit 1; fi
+grep "the image cannot be downloaded" "$work/official.txt"
 [ ! -e release.pem ]
 rm .env
 [ -z "$(docker compose ps --quiet)" ]
