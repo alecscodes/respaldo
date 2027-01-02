@@ -1,8 +1,8 @@
 //! Files on disk: written once, checked against their hash, never replaced.
 
-use crate::{Res, Vault, deny, io, space};
+use crate::{Fail, Res, Vault, deny, io, space};
 use axum::{
-    body::{Body, BodyDataStream},
+    body::{Body, BodyDataStream, Bytes},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -24,6 +24,39 @@ use tokio_util::io::ReaderStream;
 
 /// Bytes a second that one of the five connections of a machine has on the slowest line that the agent accepts.
 const SLOWEST: u64 = 6 << 10;
+/// How long the vault waits for somebody who sends less than that.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// What somebody sends. Anybody can begin to send, so whoever almost stops cannot hold the vault with it.
+pub struct Incoming(BodyDataStream, Instant);
+
+impl Incoming {
+    pub fn new(body: Body) -> Self {
+        Self(body.into_data_stream(), Instant::now() + PATIENCE)
+    }
+
+    /// The next piece, and nothing after the last one.
+    pub async fn next(&mut self) -> Option<Res<Bytes>> {
+        const INTERRUPTED: Fail = (StatusCode::BAD_REQUEST, "interrupted");
+        let Self(body, until) = self;
+        let Ok(chunk) = timeout_at(*until, body.next()).await else { return Some(Err(INTERRUPTED)) };
+        let chunk = chunk?.map_err(|_| INTERRUPTED);
+        let sent = chunk.as_ref().map_or(0, Bytes::len) as u64;
+        *until = (*until + Duration::from_millis(sent * 1000 / SLOWEST)).min(Instant::now() + PATIENCE);
+        Some(chunk)
+    }
+
+    /// Takes what nobody has read. If the vault answered and hung up while a machine is still sending, the machine
+    /// could see only a broken connection, never the answer, and would send the same again.
+    pub async fn skip(&mut self) {
+        let mut size = 0;
+        while size <= MAX_BODY
+            && let Some(Ok(chunk)) = self.next().await
+        {
+            size += chunk.len();
+        }
+    }
+}
 
 /// Where files wait until they are complete.
 pub struct Uploads {
@@ -43,20 +76,7 @@ impl Uploads {
     }
 }
 
-/// Takes what nobody has read. If the vault answered and hung up while a machine is still sending, the machine could
-/// see only a broken connection, never the answer, and would send the same again.
-pub async fn skip(body: &mut BodyDataStream) {
-    let (start, mut size) = (Instant::now(), 0);
-    while size <= MAX_BODY {
-        // Longer than a minute only for as long as it really sends, because anybody can get here.
-        let until = start + Duration::from_secs(60 + size as u64 / SLOWEST);
-        let Ok(Some(Ok(chunk))) = timeout_at(until, body.next()).await else { return };
-        size += chunk.len();
-    }
-}
-
-/// Returns how much was stored.
-pub async fn write(vault: &Vault, path: &Path, want: &str, body: &mut BodyDataStream) -> Res<u64> {
+pub async fn write(vault: &Vault, path: &Path, want: &str, body: &mut Incoming) -> Res<()> {
     let temporary = vault.uploads.folder.join(vault.uploads.next.fetch_add(1, Ordering::Relaxed).to_string());
     let result = receive(vault, &temporary, path, want, body).await;
     let _ = fs::remove_file(&temporary).await;
@@ -64,11 +84,11 @@ pub async fn write(vault: &Vault, path: &Path, want: &str, body: &mut BodyDataSt
 }
 
 /// The final name appears only after the content is complete, correct and on disk.
-async fn receive(vault: &Vault, temporary: &Path, path: &Path, want: &str, body: &mut BodyDataStream) -> Res<u64> {
+async fn receive(vault: &Vault, temporary: &Path, path: &Path, want: &str, body: &mut Incoming) -> Res<()> {
     let mut file = fs::File::create(temporary).await.map_err(io)?;
     let (mut hash, mut size) = (Sha256::new(), 0);
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|_| (StatusCode::BAD_REQUEST, "interrupted"))?;
+        let chunk = chunk?;
         size += chunk.len();
         if size > MAX_BODY {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "too large"));
@@ -92,7 +112,7 @@ async fn receive(vault: &Vault, temporary: &Path, path: &Path, want: &str, body:
         other => other.map_err(io)?,
     }
     sync_folder(path).await.map_err(io)?;
-    Ok(size as u64)
+    Ok(())
 }
 
 async fn hash_file(path: PathBuf) -> std::io::Result<String> {
@@ -215,7 +235,7 @@ mod tests {
             Ok::<_, std::io::Error>(vec![0; bytes_a_second])
         });
         let start = Instant::now();
-        skip(&mut Body::from_stream(body).into_data_stream()).await;
+        Incoming::new(Body::from_stream(body)).skip().await;
         start.elapsed().as_secs()
     }
 
@@ -223,6 +243,10 @@ mod tests {
     async fn a_refused_body_is_read_to_its_end_but_nobody_can_hold_the_vault_with_it() {
         assert_eq!(listens(8 << 10).await, 128, "a slow line sends everything");
         assert_eq!(listens(1).await, 60, "almost nothing");
+        let fast = futures_util::stream::iter([Ok::<_, std::io::Error>(vec![0; 64 << 20])]);
+        let start = Instant::now();
+        Incoming::new(Body::from_stream(fast.chain(futures_util::stream::pending()))).skip().await;
+        assert_eq!(start.elapsed().as_secs(), 60, "much at once, and then nothing");
     }
 
     #[test]

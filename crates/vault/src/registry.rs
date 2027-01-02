@@ -19,6 +19,8 @@ use std::{
 use tokio::sync::Mutex;
 
 const VERSION: u32 = 1;
+/// Why a backup is in [`Book::upheavals`] that could not be compared. The text goes on after "in backup 3".
+const UNLISTED: &str = "the files cannot be listed";
 const TRASH_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +56,9 @@ pub struct Book {
     pub upheavals: BTreeMap<u64, String>,
     /// The newest backup of each machine that was compared with the one before it.
     pub compared: BTreeMap<String, u64>,
+    /// The backups whose files cannot be listed, and the owner has accepted it.
+    #[serde(default)]
+    pub unlisted: BTreeSet<u64>,
     /// How many daily checks are done, and when the last one was.
     pub checks: u64,
     pub checked_ms: Option<u64>,
@@ -112,6 +117,7 @@ impl Default for Book {
             damage: None,
             upheavals: BTreeMap::new(),
             compared: BTreeMap::new(),
+            unlisted: BTreeSet::new(),
             checks: 0,
             checked_ms: None,
             removed_ms: 0,
@@ -173,9 +179,22 @@ impl Book {
 
     /// Notes what was different in a backup, once. The backups of each machine come in their order.
     pub fn was_compared(&mut self, machine: String, number: u64, upheaval: Option<String>) {
-        if self.compared.get(&machine).is_none_or(|last| number > *last) {
-            self.compared.insert(machine, number);
+        let is_listed_now = self.upheavals.get(&number).is_some_and(|text| text == UNLISTED);
+        let last = self.compared.entry(machine).or_default();
+        if is_listed_now || number > *last {
+            *last = number.max(*last);
+            self.upheavals.remove(&number);
             self.upheavals.extend(upheaval.map(|text| (number, text)));
+        }
+    }
+
+    /// Without its files nobody can see if a machine was broken into, so that is for the owner to decide too.
+    pub fn was_not_listed(&mut self, machine: String, number: u64) {
+        if !self.unlisted.contains(&number) {
+            // Also one that was listed before, when the whole list is made again.
+            self.upheavals.insert(number, UNLISTED.into());
+            let last = self.compared.entry(machine).or_default();
+            *last = number.max(*last);
         }
     }
 
@@ -190,7 +209,8 @@ impl Book {
         if let Some(damage) = &mut self.damage {
             damage.accepted = true;
         }
-        self.upheavals.clear();
+        let all = std::mem::take(&mut self.upheavals);
+        self.unlisted.extend(all.into_iter().filter(|(_, text)| text == UNLISTED).map(|(number, _)| number));
     }
 
     /// What the owner should know.
@@ -310,7 +330,10 @@ impl Book {
 
     /// The snapshots that can be deleted.
     pub fn expired(&self) -> Vec<String> {
-        self.loose.iter().filter(|(_, age)| **age >= TRASH_MS).map(|(id, _)| id.clone()).collect()
+        // One can have been confirmed since the last cleaning.
+        let used = self.used();
+        let is_over = |(id, age): &(&String, &u64)| **age >= TRASH_MS && !used.contains(*id);
+        self.loose.iter().filter(is_over).map(|(id, _)| id.clone()).collect()
     }
 
     pub fn deleted(&mut self, snapshots: &[String]) {
@@ -374,6 +397,7 @@ pub fn take_over(data: &Path, app: &str) -> anyhow::Result<()> {
     Ok(std::fs::write(path(data, app), serde_json::to_vec(&book)?)?)
 }
 
+#[derive(Clone, Debug)]
 pub struct Held {
     pub number: u64,
     pub keep: bool,
@@ -552,6 +576,29 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_that_cannot_be_listed_is_an_alarm_until_it_is_listed_or_accepted() {
+        let mut book = book(4);
+        book.was_not_listed("m1".into(), 2);
+        assert!(book.frozen());
+        book.was_compared("m1".into(), 2, None);
+        assert!(!book.frozen() && book.unlisted.is_empty());
+
+        book.was_not_listed("m1".into(), 3);
+        book.was_compared("m2".into(), 4, Some("gone".into()));
+        book.accept();
+        book.was_not_listed("m1".into(), 3);
+        assert!(!book.frozen(), "it is said once");
+        assert_eq!(book.unlisted, [3].into());
+
+        // The list is made again, and now an older one is a problem.
+        book.was_not_listed("m1".into(), 2);
+        assert!(book.frozen());
+        book.was_compared("m1".into(), 2, None);
+        book.was_compared("m1".into(), 3, Some("gone".into()));
+        assert!(!book.frozen(), "what came after it was compared before");
+    }
+
+    #[test]
     fn data_is_missing_until_the_last_backup_that_needs_it_is_gone() {
         let mut book = book(2);
         assert!(!book.is_missing_data());
@@ -611,6 +658,13 @@ mod tests {
         book.add(super::tests::book(2).backups.remove(1));
         book.clean(policy, 1000 * HOUR, vec![id(1), id(2)], false);
         assert_eq!(book.expired(), Vec::<String>::new());
+
+        for _ in 0..2 {
+            book.clean(policy, 1000 * HOUR, vec![id(1), id(2), id(3)], false);
+        }
+        assert_eq!(book.expired(), [id(3)]);
+        book.add(super::tests::book(3).backups.remove(2));
+        assert_eq!(book.expired(), Vec::<String>::new(), "also after the cleaning that gave it up");
     }
 
     #[test]

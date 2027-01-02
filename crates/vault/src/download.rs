@@ -301,30 +301,33 @@ impl Write for Skip<'_> {
     }
 }
 
-/// `restic dump`, which ends with this.
-struct Dump(Child, ChildStdout);
+/// A program that ends with this.
+pub struct Running(pub Child);
 
-impl Dump {
-    fn start(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<Self> {
-        let mut command = runs::command(vault, app)?;
-        let mut child = command.args(["dump", "--no-lock"]).args(args).stdout(Stdio::piped()).spawn()?;
-        let output = child.stdout.take().context("no output from restic")?;
-        Ok(Self(child, output))
-    }
-
-    /// Restic can fail after it has sent a part.
-    fn finish(mut self) -> anyhow::Result<()> {
-        io::copy(&mut self.1, &mut io::sink())?;
-        let status = self.0.wait()?;
-        ensure!(status.success(), "restic dump: {status}");
-        Ok(())
-    }
-}
-
-impl Drop for Dump {
+impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+/// `restic dump`, and what it prints.
+pub struct Dump(Running, pub ChildStdout);
+
+impl Dump {
+    pub fn start(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<Self> {
+        let mut command = runs::command(vault, app)?;
+        let mut child = command.args(["dump", "--no-lock"]).args(args).stdout(Stdio::piped()).spawn()?;
+        let output = child.stdout.take().context("no output from restic")?;
+        Ok(Self(Running(child), output))
+    }
+
+    /// Restic can fail after it has sent a part.
+    pub fn finish(mut self) -> anyhow::Result<()> {
+        io::copy(&mut self.1, &mut io::sink())?;
+        let status = self.0.0.wait()?;
+        ensure!(status.success(), "restic dump: {status}");
+        Ok(())
     }
 }
 
@@ -468,14 +471,19 @@ fn zip_name(name: &Path) -> String {
     text
 }
 
-/// A ZIP has no time zones, so this is UTC. It begins in 1980, and only counts every second second.
-pub fn zip_time(seconds: u64) -> zip::DateTime {
+/// The date and the clock in UTC.
+pub fn utc(seconds: u64) -> libc::tm {
     // SAFETY: `tm` is plain numbers, and both pointers are valid for the whole call.
-    let time = unsafe {
+    unsafe {
         let mut time: libc::tm = std::mem::zeroed();
         libc::gmtime_r(&(seconds as _), &mut time);
         time
-    };
+    }
+}
+
+/// A ZIP has no time zones, so this is UTC. It begins in 1980, and only counts every second second.
+fn zip_time(seconds: u64) -> zip::DateTime {
+    let time = utc(seconds);
     let small = |number: i32| u8::try_from(number).unwrap_or(0);
     zip::DateTime::from_date_and_time(
         u16::try_from(time.tm_year + 1900).unwrap_or(0),

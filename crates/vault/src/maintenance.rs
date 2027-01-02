@@ -125,9 +125,9 @@ async fn make_room(vault: &Vault, app: &str, passed: Duration) -> anyhow::Result
     let snapshots = store::names(&vault.repo(app).join("snapshots")).await?;
     let cleaning = |book: &mut Book| {
         let policy = book.choice.retention.unwrap_or(default);
-        Ok((book.clean(policy, passed, snapshots, over), book.expired()))
+        Ok((book.clean(policy, passed, snapshots, over), book.expired().is_empty()))
     };
-    let ((trashed, gone), expired) =
+    let ((trashed, gone), nothing_expired) =
         vault.registry.change(vault, app, cleaning).await.map_err(|(_, why)| anyhow!(why))?;
     if !trashed.is_empty() {
         warn(format!("{app}: moved to the trash: {trashed:?}"));
@@ -137,10 +137,10 @@ async fn make_room(vault: &Vault, app: &str, passed: Duration) -> anyhow::Result
     }
     // What a backup that was cut short has sent is in no snapshot, so it only shows as space in use.
     let leftovers = over && space.used > vault.pruned.lock().expect("pruned").get(app).copied().unwrap_or(0);
-    if expired.is_empty() && !leftovers || !vault.runs.close(app, over) {
+    if nothing_expired && !leftovers || !vault.runs.close(app, over) {
         return Ok(());
     }
-    let freed = free(vault, app, &expired).await;
+    let freed = free(vault, app).await;
     vault.runs.clear(app);
     freed?;
     let used = space::measure(vault, app).await?.used;
@@ -149,8 +149,10 @@ async fn make_room(vault: &Vault, app: &str, passed: Duration) -> anyhow::Result
 }
 
 /// Deletes snapshots and the data that nothing else needs.
-async fn free(vault: &Vault, app: &str, expired: &[String]) -> anyhow::Result<()> {
+async fn free(vault: &Vault, app: &str) -> anyhow::Result<()> {
     runs::forget(vault, app).await?;
+    // Not what was read before the app was closed, because a backup may have been confirmed since then.
+    let expired = vault.registry.read(app, Book::expired).await.map_err(|(_, why)| anyhow!(why))?;
     if !expired.is_empty() {
         // Those that are already gone are ignored.
         let ids = expired.iter().map(String::as_str);
@@ -160,7 +162,7 @@ async fn free(vault: &Vault, app: &str, expired: &[String]) -> anyhow::Result<()
         prune(vault, app).await?;
     }
     // Only now, so that after a sudden stop all of this happens again.
-    vault.registry.change(vault, app, sure(|book| book.deleted(expired))).await.map_err(|(_, why)| anyhow!(why))
+    vault.registry.change(vault, app, sure(|book| book.deleted(&expired))).await.map_err(|(_, why)| anyhow!(why))
 }
 
 async fn prune(vault: &Vault, app: &str) -> anyhow::Result<()> {

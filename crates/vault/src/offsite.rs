@@ -234,9 +234,9 @@ pub async fn choose(vault: &Vault, mut place: Place) -> anyhow::Result<()> {
     // The password first, because a copy can be made although the answer gets lost.
     save(vault, last.clone()).await?;
     place.password = last.password;
-    if last.repository == place.repository {
-        (place.last_ms, place.damage) = (last.last_ms, last.damage);
-    }
+    // Of a new place nothing is known, whatever the request says.
+    let is_same = last.repository == place.repository;
+    (place.last_ms, place.damage) = if is_same { (last.last_ms, last.damage) } else { (None, None) };
     let look = async {
         let look = place
             .restic(&tools(vault))
@@ -497,7 +497,8 @@ pub async fn fetch(vault: &Vault, app: &str, files: &BTreeSet<String>) -> anyhow
     };
     ask(&["cat", "config"]).await?;
     let paths: Vec<String> = files.iter().map(|file| format!("/apps/{app}/{file}")).collect();
-    let find = ["find", "--json", "--tag", app].into_iter().chain(paths.iter().map(String::as_str));
+    // The oldest first, because every copy after the damage can have it too.
+    let find = ["find", "--reverse", "--json", "--tag", app].into_iter().chain(paths.iter().map(String::as_str));
     let found = String::from_utf8(ask(&find.collect::<Vec<_>>()).await?)?;
     // The config comes last, because only the key can tell if it is right.
     for (path, mut snapshots) in copies_of(&found)?.into_iter().rev() {
@@ -510,9 +511,15 @@ pub async fn fetch(vault: &Vault, app: &str, files: &BTreeSet<String>) -> anyhow
             snapshots.truncate(TRIES);
         }
         for snapshot in snapshots {
-            let Ok(content) = ask(&["dump", &snapshot, &path]).await else {
-                ask(&["cat", "config"]).await?; // if this works, the file is damaged there too
-                continue;
+            let dump = ["dump", &snapshot, &path];
+            let content = match ask(&dump).await {
+                Ok(content) => content,
+                Err(_) => {
+                    ask(&["cat", "config"]).await?;
+                    // The other place answers. While old copies were deleted there, the file can have moved.
+                    let Ok(content) = ask(&dump).await else { continue };
+                    content
+                }
             };
             let is_right = if is_config {
                 is_config_right(vault, app, &here, &content).await?
@@ -530,7 +537,7 @@ pub async fn fetch(vault: &Vault, app: &str, files: &BTreeSet<String>) -> anyhow
     Ok(())
 }
 
-/// The snapshots that have each file, the oldest first, from before the damage. Reads what `restic find --json` prints.
+/// The snapshots that have each file, in their order. Reads what `restic find --json` prints.
 fn copies_of(found: &str) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
     #[derive(Deserialize)]
     struct Found {
@@ -555,11 +562,14 @@ fn copies_of(found: &str) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
 
 /// Its name says nothing about its content, so this tries it.
 async fn is_config_right(vault: &Vault, app: &str, here: &Path, content: &[u8]) -> anyhow::Result<bool> {
-    let now = fs::read(here).unwrap_or_default();
+    let now = fs::read(here).ok();
     store::replace(here, content).await?;
     let is_right = check::opens(vault, app).await?;
     if !is_right {
-        store::replace(here, &now).await?;
+        match now {
+            Some(now) => store::replace(here, &now).await?,
+            None => store::remove(here).await?,
+        }
     }
     Ok(is_right)
 }

@@ -7,8 +7,7 @@
 
 use crate::{BAD_REQUEST, Fail, Res, Vault, auth::Caller, deny, io, registry::Book, space, store};
 use anyhow::Context;
-use axum::{body::BodyDataStream, http::StatusCode};
-use futures_util::StreamExt;
+use axum::http::StatusCode;
 use respaldo_protocol::{Backup, Begin, Finish, PROOF_WINDOW_MS, Proof, now_ms, sha256_hex, warn};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -286,14 +285,15 @@ impl Runs {
 
     /// Before every read of repository files.
     pub fn reading(&self, app: &str, machine: &str) -> Res<()> {
-        let open = self.open.lock().expect("runs");
-        match open.get(app) {
-            Some(run) if run.phase == Phase::Closed => {
-                return Err(DELETING);
-            }
+        let mut open = self.open.lock().expect("runs");
+        match open.get_mut(app) {
+            Some(run) if run.phase == Phase::Closed => return Err(DELETING),
             // It reads for its backup, and the open run is enough to keep the data. Otherwise an app with
-            // a backup every 10 minutes would never be cleaned.
-            Some(run) if run.machine == machine && run.last_seen.elapsed() < LEASE => return Ok(()),
+            // a backup every 10 minutes would never be cleaned. Or it restores after a backup that was cut short.
+            Some(run) if run.machine == machine && run.last_seen.elapsed() < LEASE => {
+                run.last_seen = Instant::now();
+                return Ok(());
+            }
             _ => {}
         }
         self.read_until.lock().expect("reads").insert(app.into(), Instant::now() + LEASE);
@@ -329,10 +329,10 @@ impl Runs {
     }
 }
 
-pub async fn read_text(body: &mut BodyDataStream, caller: &Caller) -> Res<String> {
+pub async fn read_text(body: &mut store::Incoming, caller: &Caller) -> Res<String> {
     let mut text = Vec::new();
     while let Some(chunk) = body.next().await {
-        text.extend_from_slice(&chunk.map_err(|_| BAD_REQUEST)?);
+        text.extend_from_slice(&chunk?);
         if text.len() > 64 << 10 {
             return Err(BAD_REQUEST);
         }
@@ -351,7 +351,7 @@ pub async fn require_app(vault: &Vault, app: &str) -> Res<()> {
 }
 
 /// Returns the number of the backup when the machine may start, and nothing while the vault is still tidying up.
-pub async fn begin(vault: &Arc<Vault>, app: &str, caller: &Caller, body: &mut BodyDataStream) -> Res<Option<u64>> {
+pub async fn begin(vault: &Arc<Vault>, app: &str, caller: &Caller, body: &mut store::Incoming) -> Res<Option<u64>> {
     let Caller { machine, time_ms, .. } = caller;
     let known: Begin = serde_json::from_str(&read_text(body, caller).await?).map_err(|_| BAD_REQUEST)?;
     require_app(vault, app).await?;
@@ -433,7 +433,7 @@ pub async fn restic(vault: &Vault, app: &str, args: &[&str]) -> anyhow::Result<V
 }
 
 /// The vault decides that a backup exists, not the machine: every part has to be here, and new.
-pub async fn finish(vault: &Vault, app: &str, caller: &Caller, body: &mut BodyDataStream) -> Res<()> {
+pub async fn finish(vault: &Vault, app: &str, caller: &Caller, body: &mut store::Incoming) -> Res<()> {
     let body = read_text(body, caller).await?;
     let Finish { number, parts, .. } = Finish::parse(&body).ok_or(BAD_REQUEST)?;
     let _turn = vault.runs.turn.lock().await;
@@ -620,5 +620,11 @@ mod tests {
         assert!(!runs.close("site", true));
         tokio::time::advance(LEASE).await;
         assert!(runs.close("site", true));
+
+        runs.set("site", "m1", Phase::Open);
+        tokio::time::advance(LEASE - Duration::from_secs(1)).await;
+        runs.reading("site", "m1").unwrap();
+        tokio::time::advance(LEASE - Duration::from_secs(1)).await;
+        assert!(!runs.close("site", true), "the backup was cut short only a moment before");
     }
 }
