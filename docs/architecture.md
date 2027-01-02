@@ -116,9 +116,9 @@ Somebody who controls the whole server also has the keys of the other place and 
 
 **One repository per app.** Isolation, clear limits and clean deletion. The price: identical files in two apps are stored twice.
 
-**The panel is separate from the vault.** The panel will use [Laravel for Rust](https://laravel.com/rust), which brings accounts, two-factor sign-in, queues and schedules, but is still in beta. The vault is plain axum. A problem in the panel cannot touch the backups, and the vault enforces the trash even if the panel is broken into.
+**The panel is separate from the vault.** The panel uses [Laravel for Rust](https://laravel.com/rust), which brings accounts, two-factor sign-in, queues and schedules, but is still in beta. The vault is plain axum. A problem in the panel cannot touch the backups, and the vault enforces the trash even if the panel is broken into.
 
-**No email.** Notifications will use Telegram, ntfy and webhooks. This leaves out mail servers, their passwords and their failures.
+**No email.** Notifications use Telegram, ntfy and webhooks. This leaves out mail servers, their passwords and their failures.
 
 ## Exit codes of the agent
 

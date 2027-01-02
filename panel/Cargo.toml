@@ -1,0 +1,24 @@
+[package]
+name = "respaldo-panel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+# Laravel for Rust expects the library to be called `app`.
+[lib]
+name = "app"
+
+[dependencies]
+http = "1"
+laravel-rust = { version = "0.7", features = ["database-sqlite"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tower = "0.5"
+
+# Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
