@@ -4,8 +4,9 @@ import { useEffect, useState } from 'react';
 import { SmallButton } from '@/components/ui/button';
 
 /**
- * What the last action did. It stays in view, because the button can be far down on the page, and also when only a
- * part of the page is loaded again, until the next action. The live region is there before the text, or a screen reader would not say it.
+ * What the last action did. It stays in view until the next one, because the button can be far down on the page, also
+ * when only a part of the page is loaded again. The live region is there before the text, or a screen reader would not
+ * say it.
  */
 export function Toast() {
     const { flash } = usePage();
