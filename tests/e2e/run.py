@@ -7,6 +7,7 @@ itself always runs as that user. Every scenario ends with an official `restic ch
 import fcntl, glob, hashlib, http.client, http.server, io, json, os, pty, random, re, select, shutil, signal, socket, sqlite3, stat, struct, subprocess, sys, tarfile, tempfile, termios, threading, time, urllib.parse, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+VERSION = re.search('^version = "(.*)"', open(ROOT + '/Cargo.toml').read(), re.M)[1]
 BIN = os.environ.get('RESPALDO_BIN', ROOT + '/target/x86_64-unknown-linux-musl/release')
 MB = 1 << 20
 USER = 65534  # nobody: PostgreSQL only runs for a user that has a name
@@ -99,7 +100,7 @@ class Bench:
         self.owner('PUT', 'machines/me.' + machine, apps or ['me.site'])
 
     def ask(self, method, path, body=b'', machine='m1', key=None, at=None, nonce=None, sign=True, sent=None, signed_path=None, answer=True, name=None, headers=()):
-        """One request as a machine would sign it, or not quite."""
+        """One request as a machine would sign it, or not quite. With `answer=None` its body never arrives."""
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as Key
         key = key or Key.from_private_bytes(bytes.fromhex(open(f'{self.home}/{machine}/machine.key').read()))
         at, nonce, digest = str(at or int(time.time() * 1000)), nonce or os.urandom(16).hex(), hashlib.sha256(body).hexdigest()
@@ -113,8 +114,8 @@ class Bench:
         for k, v in [*(('x-respaldo-' + k, v) for k, v in signed.items()), *headers]:
             c.putheader(k, v)
         c.putheader('content-length', str(len(sent)))
-        c.endheaders(sent)
-        return c.getresponse().status if answer else c.close()
+        c.endheaders(None if answer is None else sent)
+        return c if answer is None else c.getresponse().status if answer else c.close()
 
     # Vault
 
@@ -613,6 +614,13 @@ def signed(b):
         r = b.run('restore', 'site', *target, code=1)
         b.check(re.search('signature|damaged', r.err) and not os.path.exists(b.home + '/back'), f'a backup {what} is refused, and nothing is written')
         b.check(b.run('list', 'site', code=None).returncode == 1 or [x['verified'] for x in b.backups()] == [True, False], 'the list says so too')
+    mine, other = b.home + '/m1/config.toml', b.home + '/other'
+    text = open(mine).read()
+    forged = {**second, 'proof': {**second['proof'], 'signature': first['proof']['signature']}}
+    b.kill_vault(), write(b.srv + '/state/me.site.json', json.dumps({**book, 'backups': [first, forged]})), b.start_vault()
+    os.makedirs(other), write(mine, text.replace(b.home + '/data', other))
+    r = b.run('restore', 'site', '--in-place', '--yes', '--unverified', code=1)
+    b.check('do not belong to site' in r.err, 'without a signature, nobody knows that it is from this machine, whatever the server says'), write(mine, text)
     b.kill_vault(), write(b.srv + '/state/me.site.json', json.dumps(book)), b.start_vault()
     write(link, re.sub('"me.m1" = .*', '', good))
     b.run('restore', 'site', *target, '--unverified', machine='m2')
@@ -933,6 +941,10 @@ path = "{live}"
     os.rename(live, live + '.gone')
     fails('nor is a missing database', 'the backup of the database live failed')
     os.rename(live + '.gone', live)
+    whole, lost = open(folder + 'config.toml').read(), b.home + '/lost.sqlite'
+    write(lost, ''), write(folder + 'config.toml', whole.replace(live, lost))
+    fails('nor is an empty one', 'the backup of the database live failed')
+    b.check(f'{lost} is empty' in b.run('doctor', code=1).out, 'and doctor finds it'), write(folder + 'config.toml', whole)
     b.run('now', 'site')
     b.check(len(b.backups()) == 2, 'and the next backup works again')
     os.chmod(folder + 'pgpass', 0o644)
@@ -1161,6 +1173,10 @@ def linking(b):
     b.check('someone else' not in str(json.loads(r.out)['notice']), 'and that is not taken for a copied key')
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as Key
     b.check(b.ask('GET', '/me.site/config', key=Key.from_private_bytes(bytes.fromhex(old))) == 403, 'its old key does not work any more')
+    token = b.owner('POST', 'tokens', {'machine': 'me.m7'})['token']
+    hello, old_key = json.dumps({'name': 'web', 'system': 'linux', 'token': token}).encode(), Key.from_private_bytes(bytes.fromhex(old))
+    b.new_machine('m7')
+    b.check(b.ask('POST', '/-/link', hello, key=old_key, name=old_key.public_key().public_bytes_raw().hex()) == 409 and use('m7', 0), 'and a token that did not help still works')
     folder = b.home + '/m1/'
     os.rename(folder + 'machine.key', folder + 'new.key'), write(folder + 'machine.key', old), os.chmod(folder + 'machine.key', 0o600), sh('chown', '-R', f'{USER}:{USER}', folder)
     b.run('link', f'http://127.0.0.1:{b.port}'), b.run('now', 'site')
@@ -1198,6 +1214,7 @@ def linking(b):
 def panel(b):
     """What the owner changes while everything goes on."""
     blob(b.home + '/data/f.bin', 5, 1), b.setup(), b.run('now', 'site')
+    b.check('respaldo edit' in b.run('doctor', code=1).out, 'without a crontab doctor says which command uses the timer of the system'), program(b.bin + '/crontab', FAKE_CRONTAB)
     cron = lambda code=0: b.run('tick', code=code)
     choice = lambda **changes: {'retention': None, 'limit_mb': None, 'at': [], **changes}
     book = lambda: json.load(open(b.srv + '/state/me.site.json'))
@@ -1251,6 +1268,17 @@ def panel(b):
     b.owner('PUT', 'me.site', choice(limit_mb=2**44)), b.check(b.owner('GET', 'me.site/space')['space']['limit'] > 1 << 60, 'a huge limit is no small one')
     b.owner('PUT', 'accounts/me', 1)
     b.check('account' in b.run('now', 'site', code=1).err, 'above the limit of the account no new backup starts')
+    lock, data = hashlib.sha256(b'lock').hexdigest(), bytes(16 * MB)
+    b.owner('PUT', 'accounts/me', 20)
+    while b.ask('POST', '/me.site/run/begin', b'{"last": [5]}') == 202:
+        time.sleep(.2)  # the vault cleans, because the limits have changed
+    send = lambda sent=None: b.ask('POST', '/me.site/data/' + hashlib.sha256(data).hexdigest(), data, sent=sent, answer=None)
+    lie = send(range(1 << 40))
+    time.sleep(.5)
+    b.check(b.ask('POST', '/me.site/locks/' + lock, b'lock') == 200, 'a size that cannot be takes no space from the others'), lie.close(), b.ask('DELETE', '/me.site/locks/' + lock)
+    waiting = send()
+    b.wait(lambda: b.ask('POST', '/me.site/locks/' + lock, b'lock') == 507, 'what is still on its way counts too'), waiting.close()
+    b.wait(lambda: b.ask('POST', '/me.site/locks/' + lock, b'lock') == 200, 'and does not count any more when it never arrives'), b.ask('DELETE', '/me.site/locks/' + lock)
     blob(b.home + '/more/f.bin', 30, 2), b.new_machine('m3', f'[apps.extra]\npaths = ["{b.home}/more"]\n'), b.link('m3')
     b.owner('PUT', 'accounts/me', 10), b.run('init', 'extra', machine='m3')
     b.check('account' in b.run('now', 'extra', code=1, machine='m3').err, 'and a new app counts from its first piece')
@@ -1393,8 +1421,8 @@ def uploads(b):
     b.setup(apps=(('m1', 'archives'),), limit_mb=200)
     folder = b.dir + '/upload/'
     os.makedirs(folder + 'photos'), blob(folder + 'game.pkg', 300, 1), write(folder + 'photos/ăî 日.jpg', 'photo'), write(folder + 'photos/empty', '')
-    paths, time_ms = ['photos/ăî 日.jpg', 'game.pkg', 'photos/empty'], 1_500_000_000_000
-    files = [{'path': path, 'size': os.path.getsize(folder + path), 'time_ms': time_ms} for path in paths]
+    paths, times = ['photos/ăî 日.jpg', 'game.pkg', 'photos/empty'], [1_500_000_001_000, 0, 1_500_000_000_000]
+    files = [{'path': path, 'size': os.path.getsize(folder + path), 'time_ms': time_ms} for path, time_ms in zip(paths, times)]
     start = lambda files, label='PS5', app=archives, code=200: b.owner('POST', app + '/uploads', {'label': label, 'files': files}, code=code)
     # A piece belongs to one file, and files without content have none.
     pieces = [open(folder + paths[0], 'rb').read()] + [open(folder + paths[1], 'rb').read()[at:at + piece] for at in range(0, 300 << 20, piece)]
@@ -1427,7 +1455,7 @@ def uploads(b):
     # A machine that stopped in the middle of `respaldo init` has left this.
     os.makedirs(f'{b.srv}/apps/{archives}/keys'), write(f'{b.srv}/apps/{archives}/keys/' + '0' * 64, '')
     b.check(all(os.stat(b.srv + path).st_mode & 0o077 == 0 for path in ('/archives', '/archives/' + upload)), 'nobody else on the server can see it')
-    b.check(len(pieces) == 11 and show(ticket) == {'piece_size': piece, 'first': 0, 'here': [], 'problem': None}, 'the first upload makes its app')
+    b.check(len(pieces) == 11 and show(ticket) == {'piece_size': piece, 'first': 0, 'until': 11, 'here': [], 'problem': None}, 'the first upload makes its app')
     b.check((send('0' * 64, 0, pieces[0]), send(ticket, 0, pieces[0], 'f' * 64), send(ticket, 0, pieces[0] + b'x'), send(ticket, 11, b'x')) == (403, 400, 400, 400), 'a wrong ticket, a damaged piece and a changed file are refused')
     b.check(send(ticket, 4, pieces[4]) == 200 and show(ticket)['here'] == [4], 'pieces come in any order')
     b.check(all(send(ticket, n, pieces[n]) == 200 for n in range(6)), 'the upload begins')
@@ -1463,7 +1491,7 @@ def uploads(b):
     b.check(r.status == 200, 'a download waits until old backups are deleted')
     archive = tarfile.open(fileobj=io.BytesIO(r.read()))
     game = archive.extractfile('game.pkg').read()
-    b.check(sorted(archive.getnames()) == ['game.pkg', 'photos', 'photos/empty', 'photos/ăî 日.jpg'] and game == b''.join(pieces[1:]) and all(archive.getmember(path).mtime == time_ms / 1000 for path in paths), 'and downloads exactly what was uploaded')
+    b.check(sorted(archive.getnames()) == ['game.pkg', 'photos', 'photos/empty', 'photos/ăî 日.jpg'] and game == b''.join(pieces[1:]) and all(archive.getmember(path).mtime == time_ms / 1000 for path, time_ms in zip(paths, times)), 'and downloads exactly what was uploaded')
     config = b.home + '/m1/config.toml'
     configured = open(config).read()
     write(config, configured.split('[apps.archives]')[0])
@@ -1490,6 +1518,13 @@ def uploads(b):
     start(files, code=409), b.check(os.listdir(b.srv + '/archives') == here, 'an upload that is refused leaves nothing behind')
     [b.owner('DELETE', f'{archives}/uploads/{id}') for id in five]
 
+    many = lambda folder: [{'path': f'{folder}/{n}', 'size': 1, 'time_ms': 0} for n in range(100)]
+    for folder in ('a', 'b'):
+        ticket = allow(start(many(folder), label=folder)['id'])
+        b.check(all(send(ticket, n, b'x') == 200 for n in range(100)), f'the files of {folder} are sent'), b.wait(lambda: 'backup' in show(ticket), 'and saved')
+    b.wait(lambda: b.owner('GET', archives + '/find?text=99') and len(b.owner('GET', archives + '/find?text=99')) == 2, 'and found')
+    b.check('many-changes' not in [x['kind'] for x in b.owner('GET', 'overview')['apps'][0]['notices']], 'an upload with other files than the one before is no alarm')
+
 
 def upload_once(b):
     """Files that a machine saves once, without an app in its configuration."""
@@ -1503,7 +1538,10 @@ def upload_once(b):
     r = json.loads(b.run('upload', 'link', b.home + '/notes', '--label', 'album', '--json').out)
     made = backups()[0]
     b.check((r['backup'], r['keep'], made['keep'], made['label'], made['machine']) == (1, True, True, 'album', 'me.m1'), 'the first upload makes the app, and stays')
-    b.run('upload', album)
+    linked = b.home + '/m1/link.toml'
+    known = open(linked).read()
+    write(linked, re.sub('"me.m1" = .*', '', known)), b.run('upload', album)
+    b.check('me.m1' not in open(linked).read().split('[trust]')[-1], 'only the first one takes keys from the server'), write(linked, known)
     b.check([x['label'] for x in backups()] == ['album', 'album  2026'] and 'album' in b.run('list', 'archives').out, 'without a label it is the name of the first path')
     show = lambda *args: [x['path'] for x in json.loads(b.run(*args, '--json').out)]
     b.check(show('files', 'archives', '1') == [album + '/photo.jpg', b.home + '/notes'] and show('find', 'archives', 'photo') == [album + '/photo.jpg'], 'its files can be seen and found')
@@ -1515,6 +1553,14 @@ def upload_once(b):
     b.run('restore', 'archives', str(r['safety_backup']), '--target', b.home + '/safe')
     b.check(open(album + '/photo.jpg').read() == 'first' and open(f'{b.home}/safe{album}/photo.jpg').read() == 'second' and os.path.exists(b.home + '/notes'), 'or to where it was, and what was there is saved first')
 
+    for name in 'ab':
+        os.makedirs(f'{b.home}/{name}'), [write(f'{b.home}/{name}/{i}', name) for i in range(120)]
+    # What was different in `b` is written down before `a` is listed again.
+    b.run('upload', 'a'), b.run('upload', 'b'), b.run('upload', 'a'), b.wait(lambda: show('files', 'archives', str(backups()[-1]['number']), b.home + '/a'), 'its files are listed')
+    b.check('many-changes' not in [x['kind'] for x in b.owner('GET', 'overview')['apps'][0]['notices']], 'another folder than the last time is no alarm')
+    password = b.home + '/m3/passwords/archives'
+    b.new_machine('m3'), b.link('m3', apps=['me.archives']), os.makedirs(os.path.dirname(password), exist_ok=True), write(password, 'x'), os.chmod(password, 0o600), sh('chown', '-R', f'{USER}:{USER}', b.home)
+    b.run('upload', 'a', machine='m3'), b.check(backups()[-1]['machine'] == 'me.m3', 'after a first one that was cut short, the next one prepares the rest')
     [blob(f'{b.home}/video/{i}.bin', 60, i) for i in range(5)], sh('chown', '-R', f'{USER}:{USER}', b.home)
     count, p = len(backups()), b.agent('upload', 'video', stderr=subprocess.DEVNULL)
     b.wait_stored(150 * MB, p)
@@ -1612,6 +1658,16 @@ def damaged(b):
     b.check(trashed() == before, 'and nothing is deleted')
     b.owner('POST', 'me.site/accept'), b.wait(lambda: kinds() == [] and len(trashed()) > len(before), 'until the owner accepts it')
 
+    b.owner('PUT', 'offsite', {'repository': off}), b.wait(lambda: state()['offsite']['last_ms'], 'there is an off-site copy again')
+    b.stop_vault(), change(largest()), b.start_vault()
+    password = {'RESTIC_PASSWORD': b.owner('GET', 'offsite/kit')['password'], 'PATH': '/usr/bin:/bin', 'HOME': b.dir}
+    copied = lambda: json.loads(subprocess.run([b.bin + '/restic', '-r', off, '--no-cache', '--no-lock', 'dump', 'latest', '--tag', 'me.site', '/offsite/me.site.json'], env=password, capture_output=True, check=True).stdout)['backups'][-1]['number']
+    for _ in range(4):
+        made = json.loads(b.run('now', 'site', '--json').out)['backup']
+        b.wait(lambda: copied() == made, f'backup {made} is copied with the damage')
+    b.stop_vault(), change_file(b, book, checks=int(os.path.basename(largest())[:2], 16) % 30, checked_ms=None), b.wait(checked, 'the next check')
+    b.check(kinds() == [] and b.restic('check', '--read-data', '--no-lock').returncode == 0, 'finds the copy from before the damage, however many came after it')
+
 
 def offsite(b):
     """A second copy somewhere else, and a new server after the old one is lost."""
@@ -1641,7 +1697,7 @@ def offsite(b):
 
     # The copies of an app that is gone stay for 30 days, and the newest one of all others stays for good.
     b.owner('DELETE', 'offsite'), b.owner('GET', 'offsite/kit', code=404), b.check(state()['offsite'] is None, 'the copy can be stopped')
-    b.owner('PUT', 'offsite', {'repository': off})
+    b.owner('PUT', 'offsite', {'repository': off, 'last_ms': 1}), b.check(state()['offsite']['last_ms'] != 1, 'nobody can say that a copy was made')
     for tag, time_ in (('me.gone', '2020-01-01 00:00:00'), ('me.site', '2020-01-01 00:00:00')):
         copy('backup', '--host', 'respaldo', '--tag', tag, '--time', time_, b.home + '/m1/config.toml')
     b.wait(done, 'the other place can be used again'), change_file(b, b.dir + '/secrets/offsite.json', last_ms=0)
@@ -2087,10 +2143,12 @@ def update(b):
     real, folder, state = open(b.program, 'rb').read(), b.home + '/bin', b.home + '/m1/state/'
     assert 'made without' not in b.run('update', code=None).err, 'the update scenario needs the programs of tests/e2e/build.sh'
 
+    later = lambda major: f'{major}{VERSION[1:]}'  # as long as this one
+
     def build(version, *changes):
         """The same program as if it was another version, with changes of the same length."""
         # Not in an address such as 127.0.0.1. Right before or after it can be a digit of another text.
-        new = re.sub(rb'(?<!\.)0\.0\.1(?!\.)', version.encode(), real)
+        new = re.sub(rb'(?<!\.)%b(?!\.)' % re.escape(VERSION.encode()), version.encode(), real)
         for old, other in changes:
             assert len(old) == len(other) and old in new
             new = new.replace(old, other)
@@ -2112,45 +2170,45 @@ def update(b):
         b.run('tick', code=code)
         return len(b.backups()) - before
 
-    good = build('0.0.2')
+    good = build(later(2))
     for what, says, offer in [
         ('nobody offers one', 'no update: ', lambda: server.files.clear()),
-        ('another key signed it', 'did not sign', lambda: server.offer('0.0.2', good, key=b'\x02' * 32)),
-        ('the download is not the signed one', 'is damaged', lambda: server.offer('0.0.2', good, sha256='a' * 64)),
-        ('the download is too long', 'larger than', lambda: server.offer('0.0.2', good, size=len(good) - 1)),
-        ('it is older', 'older than 0.0.1', lambda: server.offer('0.0.0', good)),
-        ('it does not work here', 'does not work here', lambda: server.offer('0.0.2', b'#!/bin/sh\nexit 1\n')),
-        ('it is not a program', 'does not start', lambda: server.offer('0.0.2', b'x' * 1000)),
+        ('another key signed it', 'did not sign', lambda: server.offer(later(2), good, key=b'\x02' * 32)),
+        ('the download is not the signed one', 'is damaged', lambda: server.offer(later(2), good, sha256='a' * 64)),
+        ('the download is too long', 'larger than', lambda: server.offer(later(2), good, size=len(good) - 1)),
+        ('it is older', f'older than {VERSION}', lambda: server.offer('0.0.0', good)),
+        ('it does not work here', 'does not work here', lambda: server.offer(later(2), b'#!/bin/sh\nexit 1\n')),
+        ('it is not a program', 'does not start', lambda: server.offer(later(2), b'x' * 1000)),
     ]:
         offer()
         made = next_day()
-        b.check(made == 1 and says in log() and version() == '0.0.1' and os.listdir(folder) == ['respaldo'], f'{what}: no update, but the backup')
-    server.offer('0.0.2', good), os.chmod(folder, 0o555)
+        b.check(made == 1 and says in log() and version() == VERSION and os.listdir(folder) == ['respaldo'], f'{what}: no update, but the backup')
+    server.offer(later(2), good), os.chmod(folder, 0o555)
     b.check(next_day() == 1 and 'cannot write into' in log(), 'the folder does not allow it: the same'), os.chmod(folder, 0o755)
     leave_free(b.home, 120)
-    b.check(next_day() == 1 and 'not enough space' in log() and version() == '0.0.1', 'there is not enough space: the same'), os.remove(b.home + '/filler')
+    b.check(next_day() == 1 and 'not enough space' in log() and version() == VERSION, 'there is not enough space: the same'), os.remove(b.home + '/filler')
     with open(state + 'site.lock') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX), b.check('already running' in b.run('update', code=1).err and version() == '0.0.1', 'never in the middle of a backup')
+        fcntl.flock(lock, fcntl.LOCK_EX), b.check('already running' in b.run('update', code=1).err and version() == VERSION, 'never in the middle of a backup')
 
-    b.check(next_day() == 1 and version() == '0.0.2' and 'updated from 0.0.1 to 0.0.2' in log(), 'a good version is installed, and makes the backup')
+    b.check(next_day() == 1 and version() == later(2) and f'updated from {VERSION} to {later(2)}' in log(), 'a good version is installed, and makes the backup')
     b.check(open(folder + '/respaldo.old', 'rb').read() == real and json.load(open(state + 'respaldo.update'))['trial'] is None, 'the old one is kept, and the new one has passed its trial')
     b.run('tick'), b.check('newest' in b.run('update').out, 'and that is all')
 
-    server.offer('0.0.3', build('0.0.3', (b'/run/begin', b'/run/begiX')))
-    b.check(next_day() == 1 and version() == '0.0.2' and 'back from 0.0.3' in log(), 'its first backup fails: the old version comes back, and makes it')
-    b.check(next_day() == 1 and version() == '0.0.2' and 'back from 0.0.3' in log(), 'the first time it can have been the machine, so it is tried once more')
-    b.check(next_day() == 1 and version() == '0.0.2' and '0.0.3' not in log(), 'and then not again')
-    server.offer('0.0.4', build('0.0.4', (b'respaldo.log', b'respaldo/log')))
-    b.check(next_day(code=1) == 0 and version() == '0.0.4', 'a version that dies before its first backup')
-    b.check('back from 0.0.4' in b.run('tick').err and version() == '0.0.2', 'is replaced when cron starts it again')
+    server.offer(later(3), build(later(3), (b'/run/begin', b'/run/begiX')))
+    b.check(next_day() == 1 and version() == later(2) and f'back from {later(3)}' in log(), 'its first backup fails: the old version comes back, and makes it')
+    b.check(next_day() == 1 and version() == later(2) and f'back from {later(3)}' in log(), 'the first time it can have been the machine, so it is tried once more')
+    b.check(next_day() == 1 and version() == later(2) and later(3) not in log(), 'and then not again')
+    server.offer(later(4), build(later(4), (b'respaldo.log', b'respaldo/log')))
+    b.check(next_day(code=1) == 0 and version() == later(4), 'a version that dies before its first backup')
+    b.check(f'back from {later(4)}' in b.run('tick').err and version() == later(2), 'is replaced when cron starts it again')
     known = json.load(open(state + 'site.schedule'))
     write(state + 'site.schedule', json.dumps({**known, 'tried': known['tried'] - 3600})), b.run('tick')
     b.check(len(b.backups()) == 14, 'and the backup is made after the usual pause')
 
-    server.offer('0.0.5', build('0.0.5'))
-    b.check(json.loads(b.run('update', '--json').out) == {'version': '0.0.5', 'updated': True} and version() == '0.0.5', 'it can be updated by hand')
+    server.offer(later(5), build(later(5)))
+    b.check(json.loads(b.run('update', '--json').out) == {'version': later(5), 'updated': True} and version() == later(5), 'it can be updated by hand')
     write(b.home + '/m1/passwords/site', 'wrong'), write(state + 'site.schedule', '{"done": 0, "tried": 1, "failures": 2, "running": false}')
-    b.run('now', 'site', code=1), b.check(version() == '0.0.5', 'an app that failed before the update says nothing about it')
+    b.run('now', 'site', code=1), b.check(version() == later(5), 'an app that failed before the update says nothing about it')
 
 
 def install(b):
@@ -2162,7 +2220,7 @@ def install(b):
     script = open(ROOT + '/scripts/install.sh').read().replace('{{SERVER}}', f'http://127.0.0.1:{b.address}').replace('{{RELEASE_KEY}}', key)
 
     def offer(**wrong):
-        server.offer('0.0.1', real, **wrong)
+        server.offer(VERSION, real, **wrong)
         server.files['/install'] = script.encode()
 
     def run(command, name, **options):
@@ -2184,7 +2242,7 @@ def install(b):
         offer(**wrong)
         p, path = run('curl -fsSL {} | dash', 'u3')
         b.check(p.returncode == 1 and says in p.out and not os.path.exists(path), f'{what} installs nothing')
-    offer(), server.files.pop(next(f for f in server.files if '0.0.1' in f))
+    offer(), server.files.pop(next(f for f in server.files if VERSION in f))
     b.check('cannot download' in run('curl -fsSL {} | dash', 'u3')[0].out, 'neither does a download that is not there')
     offer(), os.makedirs(b.home + '/u4/.local/bin'), sh('mount', '-t', 'tmpfs', '-o', 'noexec,mode=777', 'none', b.home + '/u4/.local/bin')
     p, path = run('curl -fsSL {} | dash', 'u4')
@@ -2270,6 +2328,9 @@ def menu(b):
     t = Terminal(b, 'restore', 'site', '1')
     t.expect('Nothing is picked'), t.type('q')
     b.check(t.process.wait(10) == 1 and t.is_restored() and 'nothing was done' in t.raw, 'restore without a folder asks in the same way')
+    t = Terminal(b, 'restore', 'site', '1')
+    t.expect('Nothing is picked'), t.type('c'), t.expect('Where to?'), t.type('\r'), t.expect('new or empty folder'), t.type('\x7f' * 200 + data + '\r'), t.expect('Is this right?'), t.type('y'), t.expect('is not empty'), t.expect('Press Enter'), t.type('\r')
+    b.check(t.process.wait(10) == 1, 'and a script hears when it did not work')
     t = Terminal(b, size=(6, 20))
     t.expect('RESPALDO'), time.sleep(1), t.type('q')
     b.check(t.process.wait(10) == 0 and t.is_restored(), 'a tiny terminal is no reason to stop')
